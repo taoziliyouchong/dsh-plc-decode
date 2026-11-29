@@ -26,7 +26,13 @@ const CONTACTS = [
   [/^(LDF|ANDF|ORF)$/, (a) => `┤${a}↓├`],
 ]
 const CONTACT_RE = /^(LD|LDI|LDP|LDF|AND|ANI|ANDP|ANDF|OR|ORI|ORP|ORF)$/
+const CMP_CONTACT_RE = /^(LD|AND|OR)(>=|<=|<>|>|<|=)$/
 const CMP_RE = /^(\?)?CMP[（(]([^)）]*)[)）]$/
+
+function cmpContactGlyph(op, args) {
+  const m = CMP_CONTACT_RE.exec(op)
+  return `┤${args[0] ?? '?'}${m ? m[2] : '?'}${args[1] ?? '?'}├`
+}
 
 function contactGlyph(op, args) {
   const a = args.join(' ')
@@ -51,6 +57,13 @@ function branchRows(insts) {
   for (const raw of list) {
     const op = String(raw.op ?? '')
     const args = (raw.args ?? []).map(String)
+    if (CMP_CONTACT_RE.test(op)) {
+      const g = cmpContactGlyph(op, args)
+      if (op.startsWith('OR')) add('∥' + g)
+      else if (op.startsWith('LD')) { pushAcc(); add(g) }
+      else add(g)
+      continue
+    }
     if (CONTACT_RE.test(op)) {
       const g = contactGlyph(op, args)
       if (op.startsWith('OR')) add('∥' + g)
@@ -85,8 +98,8 @@ function branchRows(insts) {
       else notes.push('ANB 前没有可合并的上一个块（未还原）')
       continue
     }
-    // TMR/CTR 这类「带 EN、输出还继续走」的盒：画在导线上，不当终止输出
-    if (op === 'TMR' || op === 'CTR') { add(`[${op} ${args.join(' ')}]`); continue }
+    // TMR/CTR 这类「带 EN、输出还继续走」的盒：单独成行，条件继续留在 acc 里
+    if (op === 'TMR' || op === 'CTR') { rows.push({ wire: acc, op, args }); continue }
     // 其余一律当输出：OUT / SET / RST / 功能盒；输出不消费条件（同一串条件可带多个线圈）
     rows.push({ wire: acc, op, args })
   }
@@ -99,6 +112,7 @@ function toSpecRows(rows) {
     const mark = rows.length === 1 ? '──' : i === 0 ? '┬──' : i === rows.length - 1 ? '└──' : '├──'
     const wire = mark + r.wire
     if (/^(SET|RST)$/.test(r.op)) return { wire, coil: `${r.op} ${r.args.join(' ')}` }
+    if (/^(TMR|CTR)$/.test(r.op)) return { wire, coil: `${r.op} ${r.args.join(' ')}` }
     if (r.op === 'OUT') return { wire, coil: r.args[0] ?? '' }
     if (r.args.length === 0) return { wire, coil: r.op }
     return {

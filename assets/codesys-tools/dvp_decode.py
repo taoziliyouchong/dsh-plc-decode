@@ -3,7 +3,7 @@
 dvp_decode.py — 台达 WPLSoft/ISPSoft DVP 工程文件解码器（v3.1）
 
 用法:
-    python dvp_decode.py "D:\\xx\\眉笔l.dvp" [-o 报告输出目录]
+    python dvp_decode.py "D:\\xx\\project.dvp" [-o 报告输出目录]
 
 功能:
   1. 文件结构（机型/TypeBegin块/SMT块分段）

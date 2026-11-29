@@ -52,6 +52,17 @@ const PY = 'python'
 const DVP_DECODER = join(dirname(fileURLToPath(import.meta.url)), 'assets', 'codesys-tools', 'dvp_decode.py')
 let CTX = null
 function psq(v) { return `'${String(v).replace(/'/g, "''")}'` }
+let SHELL_EXE = null
+/** 回退用的 PowerShell：优先 pwsh（7），其次 pwsh.exe，最后本机一定有的 Windows PowerShell 5.1。 */
+function pickShell() {
+  if (SHELL_EXE) return SHELL_EXE
+  for (const c of ['pwsh', 'pwsh.exe', 'powershell.exe']) {
+    const r = spawnSync(c, ['-NoProfile', '-Command', 'exit 0'], { encoding: 'utf8', timeout: 15000, windowsHide: true })
+    if (!r.error) { SHELL_EXE = c; return c }
+  }
+  SHELL_EXE = 'powershell.exe'
+  return SHELL_EXE
+}
 async function runPy(script, argv, workdir, exec) {
   const command = `$env:PYTHONIOENCODING='utf-8'; & ${PY} ${psq(script)} ${argv.map(psq).join(' ')}`
   if (CTX?.shell?.resolve && CTX?.shell?.execute) {
@@ -66,8 +77,8 @@ async function runPy(script, argv, workdir, exec) {
     const res = await (await CTX.shell.execute(spec)).result()
     return { out: String(res.stdout?.text ?? '').trim(), err: String(res.stderr?.text ?? '').trim(), exitCode: res.exitCode }
   }
-  // 宿主没有 shell 服务时回退：直接起 pwsh 子进程
-  const ps = spawnSync('pwsh', ['-NoProfile', '-Command', command], { cwd: workdir, timeout: 300000, encoding: 'utf8', windowsHide: true })
+  // 宿主没有 shell 服务时回退：直接起 PowerShell 子进程（本机可能只有 Windows PowerShell 5.1，没有 pwsh）
+  const ps = spawnSync(pickShell(), ['-NoProfile', '-Command', `[Console]::OutputEncoding=[Text.Encoding]::UTF8; ${command}`], { cwd: workdir, timeout: 300000, encoding: 'utf8', windowsHide: true })
   const errOut = String(ps.stderr ?? '').trim() || (ps.error ? String(ps.error.message) : '')
   return { out: String(ps.stdout ?? '').trim(), err: errOut, exitCode: typeof ps.status === 'number' ? ps.status : 1 }
 }
