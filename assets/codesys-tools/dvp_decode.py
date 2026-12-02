@@ -523,8 +523,26 @@ def disasm(seg, segno=0, collect=None, calib=None):
                 while j + 5 <= len(chunk):
                     nxt = chunk[j:j+5]
                     if nxt[0] == 0x90:
-                        # 2026-11-21 实证（双吸火花塞工程 ADD D524 K880 D528）：
-                        # `90 xx 00 00 10` 是操作数之间的续接标记，不是 32 位常数的高位字。
+                        # 修正：0x90 记录携带 **32 位操作数的高位字**，与主循环同一判据。
+                        # 低位字已落在上一格（K10176），高位字拼回去才是 K600000。
+                        # 旧版把这一族一律当续接标记跳过，32 位常数被截成低 16 位——
+                        # 同一工程里 DIV 的 K600000 被读成 K10176，而 dvp-tools nets
+                        # 显示 K600000，两份产物对同一指令给两个值。
+                        # 实证（双吸火花塞 ADD D524 K880 D528）的 `90 xx 00 00 10` 是 hi=0 的续接标记，
+                        # 与本条 hi≠0 的情形互不干扰。
+                        hi = nxt[2] | (nxt[3] << 8)
+                        m = re.match(r'^([KH])([0-9A-F]+)$', _args[-1]) if _args else None
+                        if hi and m:
+                            kind, digits = m.group(1), m.group(2)
+                            try:
+                                val = int(digits, 16 if kind == 'H' else 10) + (hi << 16)
+                                if kind == 'K' and val >= 0x80000000:
+                                    val -= 0x100000000
+                                _args[-1] = f"H{format(val, 'X')}" if kind == 'H' else f"K{val}"
+                                j += 5
+                                continue
+                            except ValueError:
+                                pass
                         j += 5
                         continue
                     if nxt[0] == 0x80:

@@ -85,7 +85,14 @@ function branchRows(insts) {
     }
     if (op === 'MPS') { stack.push(acc); continue }
     if (op === 'MRD') { acc = stack[stack.length - 1] ?? ''; hasAcc = acc !== ''; continue }
-    if (op === 'MPP') { acc = stack.pop() ?? ''; hasAcc = acc !== ''; continue }
+    // MPP 没有配对 MPS 时（网络开头就是 MPP）保持当前条件：栈空还把 acc 擦成空，
+    // 会让这个网络的每一条输出都丢掉起首触点（单吸段 30 实证：LD M6 / ANDP M111 / MPP
+    // 之后的五条输出全画成了直接挂母线）。
+    if (op === 'MPP') {
+      const v = stack.pop()
+      if (v !== undefined) { acc = v; hasAcc = acc !== '' }
+      continue
+    }
     if (op === 'ORB') {
       const b = blocks.pop()
       if (b !== undefined) { acc = b + '∥' + acc; hasAcc = true }
