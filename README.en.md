@@ -56,6 +56,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `plc-decode` | Unified entry: detect the four PLC formats and dispatch; args `file`, optional `outDir` |
 | `smart-pou-structure` | Internal structure of one POU: interface parameters (L-area address + type), box-level instruction chain, call sites and arguments |
 | `smart-lad` | Ladder reconstruction: per block and network, the LAD instruction sequence (LD/A/O/AN/ON, EU/ED, LPS/LRD/LPP, coils, comparisons, instruction-box placeholders) |
+| `smart-opcal` | Comparison-instruction syntax check: line-by-line against the STL exported from the same project |
 | `smart-ladder-elements` | Element-level read/write judgement for one address (or a batch) |
 | `smart-net-trace` | Network trace: elements, write coils, boxes and constants in offset order |
 | `smart-box-pins` | Box pin table: pin name = actual argument for library call boxes (MBUS_CTRL, MBUS_MSG, TON, CTU, MOV_*, …) |
@@ -89,6 +90,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `/smart-conflict <.smart>` | Address conflict audit |
 | `/smart-ladder <.smart> [address]` | Element-level read/write judgement |
 | `/smart-lad <.smart> [block] [network]` | Ladder reconstruction (LAD instruction sequence) |
+| `/smart-opcal <.smart> <exported.awl>` | Comparison-instruction syntax check |
 | `/hmi-decode <.hmismart / .fsprj / .nbp / .mcp / .emtp / .exob / .dpa> [outDir]` | HMI project decode |
 | `/hmi-diff <old .hmismart> <new .hmismart>` | HMI project diff |
 | `/ladder on\|off\|status` | Ladder switch (off by default; takes effect immediately) |
@@ -97,6 +99,16 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `/ladder-stl <stl.txt> [out.txt]` | Statement list → ladder + explanation |
 | `/ladder-spec <spec.json> [out.txt]` | Render a spec JSON |
 | `/plc-calibrate <format> <bytes or cmd:XX> <name> [note]` | Record an unresolved byte/opcode in the calibration table; later decodes use the name |
+
+### Bundled skills (load by name)
+
+| Skill | What it covers |
+|---|---|
+| `plc-decode-workflow` | Decoding ground rules: get the export first, pair every judgement with a check, two CoDeSys traps, a route for new formats |
+| `smart-read-project-workflow` | Reading .smart / .smartlib: container → blocks → instructions → operands → symbol tables, format constants, read/write judgement and limits |
+| `delta-dvp-workflow` | Reading .dvp: decoding flow, instruction-encoding reference, known limits |
+| `hmi-decode-workflow` | Reading HMI formats (.hmismart database read, .dpa, …) |
+| `ladder-workflow` | Ladder text layout rules and auto-rendering |
 
 ## Output
 
@@ -144,7 +156,7 @@ The smart `记录.json` is the input of the analysis tools (address usage, varia
 
 ```sh
 npm run check                 # syntax check
-npm run smoke                 # load the plugin and verify registrations (19 tools / 20 commands)
+npm run smoke                 # load the plugin and verify registrations (25 tools / 21 commands)
 npm run smoke -- <project>    # additionally decode one real project end-to-end
 npm pack --dry-run            # inspect package contents (node_modules and publish/ must not be inside)
 ```
@@ -157,6 +169,10 @@ hmi.js                       HMI decoding module (tools/commands/skill registrat
 ladder.js                    ladder rendering module (off by default, /ladder on; called by index.js)
 assets/decode-pack.mjs       decoded-output writer (indexes, tables, records)
 assets/smart-lad.mjs         ladder reconstruction script (used by smart-lad)
+assets/smart-opcal.mjs       comparison-instruction syntax check script (used by smart-opcal)
+assets/smart-read-project-workflow.md  .smart/.smartlib reading methodology (skill body)
+assets/plc-decode-workflow.md decoding ground rules (skill body)
+assets/delta-dvp-workflow.md Delta DVP reading and programming aid (skill body)
 assets/smart-net-trace.mjs   network trace script (used by smart-net-trace)
 assets/codesys-tools/        CoDeSys / DVP decoding Python scripts (standard library only)
 assets/hmismart-db.mjs      .hmismart database direct read (attach LocalDB, screens/objects/texts/tags)

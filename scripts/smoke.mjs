@@ -15,8 +15,8 @@ import { join } from 'node:path'
 
 import { apply, inject, name as pluginName } from '../index.js'
 
-const EXPECTED_TOOLS = 24
-const EXPECTED_COMMANDS = 20
+const EXPECTED_TOOLS = 25
+const EXPECTED_COMMANDS = 21
 
 let failed = 0
 const pass = (m) => console.log(`  ok   ${m}`)

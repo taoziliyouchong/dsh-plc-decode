@@ -58,6 +58,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `plc-decode` | 统一入口：按文件头识别四格式并分发解码，参数 `file` + 可选 `outDir` |
 | `smart-pou-structure` | 某子程序的内部结构：接口参数（L 区地址 + 类型）、盒级指令链、调用点实参 |
 | `smart-lad` | 连线还原：按块、按网络打印 LAD 指令序列（LD/A/O/AN/ON、EU/ED、LPS/LRD/LPP、线圈、比较、指令盒占位） |
+| `smart-opcal` | 比较指令语法核对：拿同一工程导出的 STL 逐条比对解码器按语法算出的比较助记符 |
 | `smart-ladder-elements` | 元素级读/写判定：某地址（可一批）的每个落点是触点（读）还是写 |
 | `smart-net-trace` | 网络级轨迹：给偏移区间，按顺序列出触点 / 写元件 / 指令盒 / 常数 |
 | `smart-box-pins` | 盒级引脚表：库调用盒（MBUS_CTRL、MBUS_MSG、TON、CTU、MOV_* 等）的「引脚名 = 实参」 |
@@ -96,6 +97,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `/smart-conflict <.smart>` | 地址冲突体检 |
 | `/smart-ladder <.smart> [地址]` | 元素级读/写判定 |
 | `/smart-lad <.smart> [块名] [网络号]` | 连线还原（LAD 指令序列） |
+| `/smart-opcal <.smart> <导出.awl>` | 比较指令语法核对 |
 | `/hmi-decode <.hmismart / .fsprj / .nbp / .mcp / .emtp / .exob / .dpa> [输出目录]` | 触摸屏工程解码 |
 | `/hmi-diff <旧 .hmismart> <新 .hmismart>` | 触摸屏新旧对比 |
 | `/ladder on\|off\|status` | 梯形图开关（默认关闭，立即生效） |
@@ -104,6 +106,16 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `/ladder-stl <stl.txt> [out.txt]` | 语句表 → 梯形图 + 讲解 |
 | `/ladder-spec <spec.json> [out.txt]` | 渲染 spec JSON |
 | `/plc-calibrate <格式> <字节或 cmd:XX> <名字> [备注]` | 把解不出的字节 / 功能码记进校准表，之后解码直接用这个名字 |
+
+### 随包技能（点名加载）
+
+| 技能 | 内容 |
+|---|---|
+| `plc-decode-workflow` | 解码总纲：先要导出件再啃字节、判定要配核对件、CoDeSys 两处易读错、新格式的通用流程 |
+| `smart-read-project-workflow` | `.smart` / `.smartlib` 的读取方法论：容器→块→指令→操作数→符号表、格式常量、读写判定与边界 |
+| `delta-dvp-workflow` | `.dvp` 的解读流程、指令编码速查、已知边界 |
+| `hmi-decode-workflow` | 触摸屏各格式的读取流程（`.hmismart` 数据库直读、`.dpa` 等） |
+| `ladder-workflow` | 文字梯形图的排版规范与自动成图 |
 
 ## 输出位置
 
@@ -151,7 +163,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 ```sh
 npm run check                 # 语法检查
-npm run smoke                 # 装载插件 + 核对注册面（工具 19 个 / 命令 20 个）
+npm run smoke                 # 装载插件 + 核对注册面（工具 25 个 / 命令 21 个）
 npm run smoke -- <工程文件>    # 额外对一个真实工程跑端到端解码，核对产物落盘
 npm pack --dry-run            # 看包里内容（node_modules、publish/ 不应进包）
 ```
@@ -164,6 +176,10 @@ hmi.js                      触摸屏解码模块（工具/命令/技能注册�
 ladder.js                   梯形图模块（默认关闭，/ladder on；由 index.js 调用）
 assets/decode-pack.mjs      解码产物落盘（索引/目录/表格/记录）
 assets/smart-lad.mjs        连线还原脚本（由 smart-lad 工具调用）
+assets/smart-opcal.mjs      比较指令语法核对脚本（由 smart-opcal 工具调用）
+assets/smart-read-project-workflow.md  .smart/.smartlib 读取方法论（技能正文）
+assets/plc-decode-workflow.md 解码总纲（技能正文）
+assets/delta-dvp-workflow.md 台达 DVP 读取与编程辅助（技能正文）
 assets/smart-net-trace.mjs  网络轨迹脚本（由 smart-net-trace 工具调用）
 assets/codesys-tools/       CoDeSys / DVP 解码 Python 脚本（只用标准库）
 assets/hmismart-db.mjs      .hmismart 数据库直读（附加 LocalDB 查表，出画面/元件/文本/变量）

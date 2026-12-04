@@ -1,4 +1,4 @@
-﻿/**
+/**
  * PLC 工程文件解码插件（DeepSeek Harness / Cordis）
  *
  * 一个入口承载多品牌 PLC 工程文件的解码与分析：
@@ -23,6 +23,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
+import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { writeSmartPack, writeSourcePack } from './assets/decode-pack.mjs'
 import { registerHmi } from './hmi.js'
 import { apply as applyLadder, maybeLadderHint } from './ladder.js'
@@ -434,11 +435,6 @@ ctx.tools.register(dvpToolShell(
 
 // ───────────────────────── SMART（内嵌增强版解码器） ─────────────────────────
 
-/** 常见块名白名单：补足短名与拉丁字母开头的块名（0x0D 名记录扫描时放宽用，可自行增补）。 */
-const KNOWN_BLOCKS = ['主程序', '初始化', '手动', '自动', '报警', '输出', 'S_ITR']
-// 库块/用户库块名（0D00 记录但无标准指令盒头，需强行解码）
-const LIB_BLOCKS = ['MBUS_CTRL', 'MBUS_MSG', 'MBUSM1', 'MBUSM2', 'INT_0']
-
 /** 解容器：SH3（工程）或 DEM（库）→ zlib 流 → 内部文档 Buffer */
 function decodeContainer(raw) {
   const magic = raw.subarray(0, 4).toString('ascii')
@@ -483,19 +479,20 @@ function extractTexts(data) {
   return out
 }
 
-/** POU 块清单（tag 0x0D 名记录）：项目树块 + 库块 + 任意中文名块 */
+/** POU 块清单（tag 0x0D 名记录）：不依赖块名清单，只认记录结构——
+ *  `0D 00 <len u16> <GBK 名>`，名字是标识符，且名字后紧跟 ≥6 个 0（块清单记录尾部全 0；
+ *  同 tag 的普通字符串记录尾部非 0）。块顺序＝记录在文件里的出现顺序＝项目树顺序。 */
+const POU_NAME_RE = /^[\u4e00-\u9fa5A-Za-z_][\u4e00-\u9fa5A-Za-z0-9_]{0,39}$/
 function findPous(data) {
   const marks = []
-  for (let i = 0; i < data.length - 6;) {
+  for (let i = 0; i < data.length - 12;) {
     if (data[i] === 0x0D && data[i + 1] === 0x00) {
       const ln = data[i + 2] | (data[i + 3] << 8)
-      if (ln > 0 && ln < 40 && i + 4 + ln <= data.length) {
+      if (ln > 0 && ln < 40 && i + 4 + ln + 6 <= data.length) {
         const nm = gbk(data.subarray(i + 4, i + 4 + ln)).trim()
-        if (KNOWN_BLOCKS.includes(nm) || LIB_BLOCKS.includes(nm) || /^[\u4e00-\u9fa5][\u4e00-\u9fa5A-Za-z0-9_]{1,39}$/.test(nm)) {
-          marks.push({ off: i, name: nm })
-        }
-        i += 4 + ln
-        continue
+        let zeros = 0
+        for (let q = i + 4 + ln; q < i + 4 + ln + 6; q++) if (data[q] === 0) zeros++
+        if (nm && POU_NAME_RE.test(nm) && zeros >= 6) { marks.push({ off: i, name: nm }); i += 4 + ln; continue }
       }
     }
     i += 1
@@ -503,17 +500,32 @@ function findPous(data) {
   return marks
 }
 
+/** 块名表（findName 用）：按容器缓冲缓存，避免每个盒都重扫全文。 */
+const _pouNameCache = new WeakMap()
+function pouNames(data) {
+  let names = _pouNameCache.get(data)
+  if (!names) {
+    const seen = new Set()
+    names = findPous(data).map((m) => m.name).filter((n) => (seen.has(n) ? false : seen.add(n)))
+    _pouNameCache.set(data, names)
+  }
+  return names
+}
+
 const INST_RE = /^(MOV_W|MOV_B|MOV_DW|MUL_I|MUL_DI|INC_W|INC_DW|ADD_I|ADD_DI|SUB_I|SUB_DI|DIV_I|DIV_DI|WAND_DW|WOR_DW|WXOR_DW|SHL_DW|SHR_DW|BCD_I|I_BCD|S_ITR|INT_0|MBUS_CTRL|MBUS_MSG|READ_RTC|SET_RTC|HSC0_|HSC2_|B_I|I_B|NET_EXE|PID_EXE|TON|TOF|TONR|CTU|CTD|CTUD|ENI|DISI|HSC|BCD|LPS|LRD|LPP|SCRT|XMT|RCV|ATCH|DTCH|DIV|MOD|ABS|NEG|SWAP|FILL|ROTL|ROTR)$/
 
-/** 指令盒头：01 01 00 00 00 <序号 00-0F ×1-2> 03 01
- *  全文件验证：序号字节不限于 02/05/06（旧版只认 02/05/06 03 01，漏掉约 85% 盒头，
+/** 元素头：01 01 <元素类型> 00 00 00 <序号 00-0F ×1-2> 03 01
+ *  元素类型 0＝指令盒、1＝触点（含比较触点）、2＝写线圈。只认 0 时，触点会被"错位一格"匹配成
+ *  kind=0 的记录并进前一个指令盒，比较触点就被标成上一个盒的指令名（如 MOV_W?）。
+ *  序号字节不限于 02/05/06（旧版只认 02/05/06 03 01，漏掉约 85% 盒头，
  *  导致"一条记录带 30+ 操作数"的盒子流未切分）。
  *  注意：子记录/元数据块同样以 01 01 00 00 00 开头（如 01 03 01 01 02 00 00 00 01 03 01），
  *  必须校验"最小信号"——头后 48B 内出现引脚名 ASCII（IN/OUT/EN/指令名…）或操作数对，否则为元数据假头。 */
 function findHeads(data) {
-  const heads = []
+  const raw = []
   for (let i = 0; i < data.length - 12;) {
-    if (data[i] === 0x01 && data[i + 1] === 0x01 && data[i + 2] === 0x00 && data[i + 3] === 0x00 && data[i + 4] === 0x00) {
+    if (data[i] === 0x01 && data[i + 1] === 0x01 && [0x00, 0x01, 0x02].includes(data[i + 2])
+      && data[i + 3] === 0x00 && data[i + 4] === 0x00) {
       const b6 = data[i + 5]
       const tail = (b6 <= 0x0F && data[i + 6] === 0x03 && data[i + 7] === 0x01)
         || (b6 <= 0x0F && data[i + 6] <= 0x0F && data[i + 7] === 0x03 && data[i + 8] === 0x01)
@@ -526,10 +538,16 @@ function findHeads(data) {
         }
         // 网络行元数据盒：操作数计数以 "<count> 00 00 03/04" 编码（如 19 00 00 03、20 00 00 04），无 02 00 对
         const hasMeta = /.{2}[\x00-\x7f]?[\x00-\x7f]?[\x00-\x7f]?\x00\x00\x0?[34]/.test(body.toString('binary'))
-        if (hasAscii || hasOp || hasMeta) { heads.push(i); i += 1; continue }
+        if (hasAscii || hasOp || hasMeta) { raw.push(i); i += 1; continue }
       }
     }
     i += 1
+  }
+  // 同一元素可能被匹配两次（真头与错位一格的头），按偏移聚簇只留最早那个。
+  const heads = []
+  for (const h of raw) {
+    if (heads.length && h - heads[heads.length - 1] < 9) continue
+    heads.push(h)
   }
   return heads
 }
@@ -547,13 +565,13 @@ function findName(data, off, nxt) {
     let cnt = 0
     while (e < seg.length && seg[e] !== 0 && cnt < 30) { e++; cnt++ }
     const nm = gbk(seg.subarray(ci + 9, e)).trim()
-    if (nm && (KNOWN_BLOCKS.includes(nm) || LIB_BLOCKS.includes(nm) || /^[\u4e00-\u9fa5][\u4e00-\u9fa5A-Za-z0-9_]{0,39}$/.test(nm))) return nm
+    if (nm && POU_NAME_RE.test(nm) && pouNames(data).includes(nm)) return nm
   }
   const m = /([A-Z][A-Z0-9_]{2,20})\x00/.exec(seg.toString('binary'))
   if (m && INST_RE.test(m[1])) return m[1]
-  // 兜底：文本段里的中文标识符（2–20 字），按出现顺序取第一个
-  const cm = /[\u4e00-\u9fa5][\u4e00-\u9fa5A-Za-z0-9_]{1,19}/.exec(gbk(seg.subarray(0, 80)))
-  if (cm) return cm[0]
+  // 兜底：文本段里出现已知块名时取该块名，避免把注释里的中文串当指令名
+  const txt = gbk(seg.subarray(0, 80))
+  for (const p of pouNames(data)) if (txt.includes(p)) return p
   return '?'
 }
 
@@ -783,6 +801,16 @@ function pinConstAt(doc, p) {
   return v >= 0 && v < 100000000 ? { v, size: 8 } : null
 }
 
+/** 元素头 `01 01 XX 00 00 00 YY 03 01` 里的 XX：01＝触点／比较触点、02＝写元件、00＝指令盒。
+ *  比较触点两脚都是输入，「末位＝OUT」只对指令盒成立，对触点不成立（否则两脚都被报成写）。 */
+function pinElemKind(doc, off) {
+  for (let p = off; p > Math.max(0, off - 0x60); p--) {
+    if (doc[p] === 0x01 && doc[p + 1] === 0x01 && doc[p + 3] === 0x00 && doc[p + 4] === 0x00 &&
+        doc[p + 5] === 0x00 && doc[p + 7] === 0x03 && doc[p + 8] === 0x01) return doc[p + 2]
+  }
+  return null
+}
+
 function pinRecords(doc, lo, hi) {
   const found = []
   for (let p = Math.max(0, lo | 0); p < Math.min(hi | 0, doc.length); p++) {
@@ -791,6 +819,7 @@ function pinRecords(doc, lo, hi) {
     const c = pinConstAt(doc, p)
     if (c !== null) { found.push({ off: p, name: `常数 ${c.v}` }); p += c.size - 1 }
   }
+  for (const f of found) f.kind = pinElemKind(doc, f.off)
   const recs = []
   let cur = []
   for (const f of found) {
@@ -842,7 +871,9 @@ function pinDumpAddr(doc, recs, target) {
     const idx = r.findIndex(f => f.off === h)
     const verdict = r.length === 1
       ? '单操作数盒（触点／引脚定义段）'
-      : (idx === r.length - 1 ? '**写**（末位＝OUT）' : '读（前位＝IN）')
+      : (r[0].kind === 0x01
+        ? '读（触点／比较触点，两脚都是输入）'
+        : (idx === r.length - 1 ? '**写**（末位＝OUT）' : '读（前位＝IN）'))
     L.push(`| 0x${h.toString(16)} | 0x${r[0].off.toString(16)}–0x${r[r.length - 1].off.toString(16)} | ${r.map(f => f.name).join(' \\| ')} | ${verdict} |`)
   }
   }
@@ -856,7 +887,7 @@ function pinDumpAddr(doc, recs, target) {
     L.push('> 指针实参＝把这个地址交给盒用（如 MBUS_MSG 的 DataPtr＝&VB160）：盒读写从它起的缓冲区。**「直接操作数 0 处」不等于「没人用」** —— 判某地址有没有被用，要把指针一起算。')
     L.push('')
   }
-  L.push('> 判据（字节验证）：盒内末位＝OUT（写）、前位＝IN（读）。')
+  L.push('> 判据（字节验证）：元素头 XX=01 是触点／比较触点，两脚都判读；XX=00/02 是指令盒或写元件，末位＝OUT（写）、前位＝IN（读）。')
   L.push('> 3 引脚盒（MUL/SUB/DIV）在字节里被拆成两个「对」，每对都是「IN … OUT」，所以同一个 OUT 会出现两次、都判写——这是对的。')
   L.push('> 只出现在「记录外」的引用不算程序引用（符号表/索引区里每个变量都会出现一次）。')
   L.push('> ⚠ **判读/写别信上表的「单操作数盒＝触点」**：线圈与 S/R 线圈同样是单操作数、且用符号名写的元素这里根本看不到。要判"某位到底有没有被写"请用 `smart-ladder-elements`（或 `/smart-ladder <工程.smart> <地址>`），本工具只用于引脚级归属与区间原文。')
@@ -1051,10 +1082,13 @@ function decodeSmartFile(file, outDir, base) {
     let nxt = heads[k + 1] ?? off + 0x1000
     for (const { off: poff } of pou) { if (poff > off) { nxt = Math.min(nxt, poff); break } }
     let nm = findName(data, off, nxt)
-    // 接不到名字时沿用上一个名字（就近取名）——承来的名字加 ? 后缀标出"未必是这条指令"。
-    // 曾出现测速段整段被标成 MUL_I（实为触点）的误读，标记后一眼可辨。
+    // 触点/线圈本身没有指令名，按元素类型直接标出来；只有指令盒才做"就近取名"，
+    // 承来的名字前置 ? 标成推测（写成 "MOV_W?" 极易被当成 MOV_W 指令本身）。
+    const elemKind = data[off + 2]
     if (nm !== '?') lastNm = nm
-    else nm = lastNm === '?' ? '?' : `${lastNm}?`
+    else if (elemKind === 0x01) nm = '触点'
+    else if (elemKind === 0x02) nm = '线圈'
+    else nm = lastNm === '?' ? '?' : `?${lastNm}`
     const ops = extractOperands(data, off, nxt)
     let pouName = '(文件头)'
     for (const { off: poff, name: pnm } of pou) {
@@ -2772,6 +2806,25 @@ async function runDiff(ctx, oldP, newP, signal, base) {
 
 // ───────────────────────── 应用注册 ─────────────────────────
 
+/** 随包技能：两种格式的读取方法论。模型不主动调，用户要时点名加载。 */
+const SKILLS = [
+  {
+    name: 'plc-decode-workflow',
+    description: 'PLC 工程解码总纲：先要导出件再啃字节、按核对件定判定、CoDeSys 两处易读错、遇到新格式的通用流程。解任何 PLC 工程前先加载。',
+    file: 'plc-decode-workflow.md',
+  },
+  {
+    name: 'smart-read-project-workflow',
+    description: '西门子 S7-200 SMART 工程/.smartlib 读取方法论：容器→块→指令→操作数→符号表，含已定死的格式常量、读写判定与边界。读 .smart 工程前加载。',
+    file: 'smart-read-project-workflow.md',
+  },
+  {
+    name: 'delta-dvp-workflow',
+    description: '台达 DVP 工程解码与编程辅助：读 .dvp→解码报告→按段/器件/指令理解程序，含指令编码速查与已知边界。读 .dvp 工程前加载。',
+    file: 'delta-dvp-workflow.md',
+  },
+]
+
 export function apply(ctx, config = {}) {
   registerDvpTools(ctx)
   // 2026-11-05：读插件配置的归档根目录（config.archiveDir）。不配置时保持旧行为不变。
@@ -3338,6 +3391,59 @@ export function apply(ctx, config = {}) {
     },
   })
 
+  // ── 工具十三：比较指令语法核对（拿 STL 导出验解码器的操作码语法，不靠手抄对照表）──
+  ctx.tools.register({
+    name: 'smart-opcal',
+    description: '西门子 S7-200 SMART 比较指令语法核对：拿同一工程导出的 STL（.awl/.txt）逐条比对解码器按语法算出的比较助记符，报「对上多少条、哪一条对不上」。解码器的比较操作码来自语法（连续三块、每块 6 个关系 × 3 个栈操作），不存手抄对照表；需要复核语法或换工程/换版本时跑它。只读，不改动工程文件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '.smart 工程文件路径。' },
+        awl: { type: 'string', description: '同一工程导出的 STL 文件路径（.awl 或 .txt）。' },
+      },
+      required: ['file', 'awl'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          text: { type: 'string' },
+        },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const p = String(args.file ?? '').trim()
+      const a = String(args.awl ?? '').trim()
+      if (!p || !a) throw new Error('参数 file 与 awl 都不能为空')
+      const abs = resolve(p)
+      const absAwl = resolve(a)
+      if (!existsSync(abs)) throw new Error(`文件不存在: ${p}`)
+      if (!existsSync(absAwl)) throw new Error(`文件不存在: ${a}`)
+      const script = join(ASSETS_DIR, 'smart-opcal.mjs')
+      if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
+      const policy = ctx.sandboxPolicy && exec && exec.agent
+        ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
+        : undefined
+      const spec = ctx.shell.resolve({
+        command: `& node ${psq(script)} ${psq(abs)} ${psq(absAwl)}`,
+        workdir: dirname(abs),
+        timeoutMs: TIMEOUT_MS,
+        ...policy ? { sandboxPolicy: policy } : {},
+        ...exec && exec.signal ? { signal: exec.signal } : {},
+      })
+      const res = await shellResult(ctx, spec)
+      const out = String(res.stdout?.text ?? '').trim()
+      const err = String(res.stderr?.text ?? '').trim()
+      if (res.exitCode !== 0 && !out) throw new Error(`语法核对脚本退出码 ${res.exitCode}\n${err || '(无输出)'}`)
+      return { ok: true, text: `比较指令语法核对（${basename(abs)}）：\n${out}` }
+    },
+  })
+
   ctx.commands.register({
     name: 'smart-lad',
     description: 'S7-200 SMART 连线还原：打印某块每网络的 LAD 指令序列（串/并联/边沿/比较/盒）',
@@ -3362,6 +3468,35 @@ export function apply(ctx, config = {}) {
         return out
       } catch (e) {
         return `连线还原失败: ${e.message}`
+      }
+    },
+  })
+
+  ctx.commands.register({
+    name: 'smart-opcal',
+    description: 'S7-200 SMART 比较指令语法核对：拿导出的 STL 验证解码器的比较操作码语法（报对上几条、哪条不符）',
+    input: { hint: '<工程.smart> <导出.awl>' },
+    handler: async ({ rawInput }) => {
+      try {
+        const [file, awl] = splitArgs(rawInput)
+        if (!file || !awl) throw new Error('用法: /smart-opcal <工程.smart> <导出.awl>')
+        const abs = resolve(file)
+        const absAwl = resolve(awl)
+        if (!existsSync(abs)) throw new Error(`文件不存在: ${file}`)
+        if (!existsSync(absAwl)) throw new Error(`文件不存在: ${awl}`)
+        const script = join(ASSETS_DIR, 'smart-opcal.mjs')
+        if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
+        const spec = ctx.shell.resolve({
+          command: `& node ${psq(script)} ${psq(abs)} ${psq(absAwl)}`,
+          workdir: dirname(abs),
+          timeoutMs: TIMEOUT_MS,
+        })
+        const res = await shellResult(ctx, spec)
+        const out = String(res.stdout?.text ?? '').trim()
+        const err = String(res.stderr?.text ?? '').trim()
+        return out || err || '语法核对脚本无输出'
+      } catch (e) {
+        return `语法核对失败: ${e.message}`
       }
     },
   })
@@ -3613,6 +3748,25 @@ export function apply(ctx, config = {}) {
       return { kind: 'success', text: '已记入校准表：' + format + ' ' + key + ' → ' + name + '（下次解码生效）' }
     },
   })
+
+  // ── 技能：两篇读取方法论（bundled 来源，rank 与官方 bundled 技能一致）──
+  ctx.skills.registerProvider(() => ({
+    name: 'plc-decode',
+    list: () => Promise.resolve(SKILLS.map(s => ({
+      name: s.name,
+      description: s.description,
+      invocation: { modelInvocable: false, userInvocable: true },
+      provider: 'plc-decode',
+      source: 'bundled',
+      resourceBase: { kind: 'directory', path: new URL('./assets/', import.meta.url).pathname },
+      rank: BUNDLED_SKILL_RANK,
+      locator: new URL(`./assets/${s.file}`, import.meta.url),
+    }))),
+    async get(candidate) {
+      const s = SKILLS.find(x => x.name === candidate.name) ?? SKILLS[0]
+      return { ...candidate, content: readFileSync(new URL(`./assets/${s.file}`, import.meta.url), 'utf8') }
+    },
+  }))
 }
 
 // 内部导出（诊断/CLI 验证用，不参与工具的 ctx 注册）：与工具相同的解码入口
