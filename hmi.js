@@ -180,7 +180,7 @@ async function decodeHmismart(ctx, file, outDir, base, signal, exec) {
         outd: target,
         text: [
           dbLog,
-          '下一步: 读 HMI解码报告.md（规模 + 文本最多的画面）；画面｜元件｜文本逐条见 12-文本.tsv，去重后的屏上文本见 15-屏上文本.tsv。',
+          '下一步: 读 HMI解码报告.md（规模 + 文本最多的画面）；画面｜元件｜文本逐条见 12-文本.tsv，去重后的屏上文本见 15-屏上文本.tsv，按地址反查屏变量见 16-地址对照.tsv。',
         ].filter(Boolean).join('\n'),
       }
     } catch (e) {

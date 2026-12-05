@@ -95,6 +95,19 @@ try {
         $cmd = $conn.CreateCommand(); $cmd.CommandTimeout = 60
         $cmd.CommandText = "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED"
         [void]$cmd.ExecuteNonQuery()
+        # Version guard: the attached db must belong to the same file we were asked to read.
+        # Two project folders can share the same base name (e.g. "proj" and "proj - copy");
+        # reading the wrong one silently produces a report for another version.
+        try {
+            $q = $conn.CreateCommand(); $q.CommandTimeout = 60
+            $q.CommandText = "SELECT physical_name FROM sys.database_files WHERE type = 0"
+            $phys = [string]$q.ExecuteScalar()
+            if ($phys -and ($phys -ne $src)) {
+                Write-Host ("WARN attached database belongs to another file:")
+                Write-Host ("     db   : " + $phys)
+                Write-Host ("     asked: " + $src)
+            }
+        } catch { }
         Write-Host ("using attached database: " + $attachedDb)
     } else {
         # Path B: private copy + attach.
@@ -172,6 +185,22 @@ LEFT JOIN HmiTagTable t ON t.TagId = b.ObjId
 LEFT JOIN HmiAddressTable a ON a.Id = t.AddressId
 WHERE b.ObjTypeCode = 1179361025 AND b.Deleted = 0
 ORDER BY b.ObjName
+"@
+
+    Write-Tsv "16-tagaddr.tsv" @"
+SELECT b.ObjName AS tag,
+       a.Address AS address,
+       a.DataType AS data_type,
+       cy.CycleTime AS cycle_ms,
+       co.Station AS station,
+       co.Driver AS driver
+FROM HmiBasicTable b
+LEFT JOIN HmiTagTable t ON t.TagId = b.ObjId
+LEFT JOIN HmiAddressTable a ON a.Id = t.AddressId
+LEFT JOIN HmiCycleTable cy ON cy.CycleId = t.AcquisitionCycleId
+LEFT JOIN HmiConnectionTable co ON co.Id = t.ConnectionId
+WHERE b.ObjTypeCode = 1179361025 AND b.Deleted = 0
+ORDER BY a.Address, b.ObjName
 "@
 
     Write-Tsv "14-type.tsv" @"

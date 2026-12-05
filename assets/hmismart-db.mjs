@@ -17,6 +17,7 @@
  *   13-变量.tsv       变量名 / 地址 / PLC型号 / 数据类型
  *   14-对象类型.tsv   对象类型码分布
  *   15-屏上文本.tsv   去重后的屏上文本（同一句多屏用「、」合并画面）
+ *   16-地址对照.tsv   变量 / 地址 / 数据类型 / 采集周期 / 站名 / 驱动
  *   08-统计.json
  *   HMI解码报告.md
  *
@@ -72,6 +73,7 @@ const HEAD = {
   '12-text.tsv': ['画面', '文件夹', '元件', '中文', '英文', '隐藏', '系统消息', '类型', 'X', 'Y'],
   '13-tag.tsv': ['变量', '地址', 'PLC型号', '数据类型'],
   '14-type.tsv': ['类型码', '条数'],
+  '16-tagaddr.tsv': ['变量', '地址', '数据类型', '采集ms', '站名', '驱动'],
 }
 const FINAL = {
   '10-screen.tsv': '10-画面.tsv',
@@ -79,6 +81,7 @@ const FINAL = {
   '12-text.tsv': '12-文本.tsv',
   '13-tag.tsv': '13-变量.tsv',
   '14-type.tsv': '14-对象类型.tsv',
+  '16-tagaddr.tsv': '16-地址对照.tsv',
 }
 const readTsv = (f) => {
   const p = path.join(outDir, f)
@@ -231,6 +234,7 @@ md.push('')
 md.push('- 要逐条看屏上文字：读 `12-文本.tsv`（画面｜元件｜中文｜英文｜位置）')
 md.push('- 要拿去翻译的清单：读 `15-屏上文本.tsv`（已去重，同一句多屏用「、」合并）')
 md.push('- 要核对画面结构：读 `10-画面.tsv` / `11-元件.tsv`')
+md.push('- 要按地址反查屏变量（地址｜数据类型｜采集周期｜站名）：读 `16-地址对照.tsv`')
 md.push('- 坐标可判元件是否落在屏内；但屏尺寸要自己确认（`HmiScreenTable.ScreenDeviceType` 只给型号，不给分辨率）')
 fs.writeFileSync(path.join(outDir, 'HMI解码报告.md'), md.join('\n') + '\n', 'utf8')
 

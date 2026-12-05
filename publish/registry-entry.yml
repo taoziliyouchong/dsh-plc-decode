@@ -2,6 +2,6 @@ url: https://github.com/taoziliyouchong/dsh-plc-decode
 name: taoziliyouchong/dsh-plc-decode
 category: tools
 description:
-  en: Reads PLC projects inside DSH — CoDeSys, Delta and Siemens S7-200 SMART projects come out as readable reports of the programs and variables inside.
-  zh: 在 DSH 里读 PLC 工程文件：CoDeSys、台达、西门子 SMART 工程里的程序与变量，读成能看的报告。
+  en: Reads industrial control projects in DSH — CoDeSys, Delta and Siemens S7-200 SMART PLC projects, plus WinCC flexible SMART, FStudio, Omron NB, MCGS, EasyBuilder Pro and DIAScreen HMI projects, as searchable reports and tables.
+  zh: 在 DSH 里读工控工程文件：PLC（CoDeSys、台达、西门子 SMART）与触摸屏（WinCC flexible SMART、繁易 FStudio、欧姆龙 NB、MCGS、威纶通 EasyBuilder Pro、台达 DIAScreen）的程序、画面、控件、变量与地址，读成能查的报告与表。
 icon: https://raw.githubusercontent.com/taoziliyouchong/dsh-plc-decode/main/assets/icon-180.png
