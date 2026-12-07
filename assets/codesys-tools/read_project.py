@@ -52,9 +52,10 @@ def read_varint(b, i):
             raise ValueError("varint too long")
 
 
-def load_strings(path):
-    with open(path, "rb") as f:
-        data = f.read()
+def load_strings(data):
+    if isinstance(data, str):
+        with open(data, "rb") as f:
+            data = f.read()
     i = 0
     count, i = read_varint(data, i)
     out = []
@@ -72,6 +73,12 @@ def decode(b):
 
 def load_payload(path):
     data = open(path, "rb").read()
+    ln = struct.unpack("<I", data[16:20])[0]
+    return data[20:20 + ln]
+
+
+def payload_bytes(data):
+    """同 load_payload，但吃已读进内存的字节（解包时已缓存，不再回读磁盘）。"""
     ln = struct.unpack("<I", data[16:20])[0]
     return data[20:20 + ln]
 
@@ -298,12 +305,29 @@ def extract(project_path, out_dir):
     extract_dir = os.path.join(out_dir, "extracted")
     os.makedirs(extract_dir, exist_ok=True)
 
+    # 解包时每个条目留在内存，后面 meta / object 解析直接从 cache 取，
+    # 省掉每个对象再开一次磁盘；extracted/ 照旧落盘——它是 diff 工具的输入。
+    cache = {}
+    made_dirs = set()
     with zipfile.ZipFile(project_path) as z:
-        z.extractall(extract_dir)
+        for info in z.infolist():
+            if info.is_dir():
+                continue
+            data = z.read(info)
+            parts = [p for p in info.filename.replace("\\", "/").split("/") if p]
+            if not parts:
+                continue
+            dest = os.path.join(extract_dir, *parts)
+            parent = os.path.dirname(dest)
+            if parent and parent not in made_dirs:
+                os.makedirs(parent, exist_ok=True)
+                made_dirs.add(parent)
+            with open(dest, "wb") as f:
+                f.write(data)
+            cache[parts[-1]] = data
     print(f"[1] 解包完成: {extract_dir}")
 
-    str_path = os.path.join(extract_dir, "__shared_data_storage_string_table__.auxiliary")
-    strings = load_strings(str_path)
+    strings = load_strings(cache["__shared_data_storage_string_table__.auxiliary"])
     with open(os.path.join(out_dir, "全部字符串.txt"), "w", encoding="utf-8") as f:
         for n, s in enumerate(strings):
             f.write(f"[{n}]\t{decode(s)}\n")
@@ -328,7 +352,9 @@ def extract(project_path, out_dir):
         if fn.endswith(".meta"):
             guid = fn[:-5]
             try:
-                data = open(os.path.join(extract_dir, fn), "rb").read()
+                data = cache.get(fn)
+                if data is None:
+                    data = open(os.path.join(extract_dir, fn), "rb").read()
                 plen = struct.unpack("<I", data[16:20])[0]
                 meta = data[20:20 + plen]
                 meta_map[guid.lower()] = parse_meta(meta, guid.lower(), strings)
@@ -359,7 +385,8 @@ def extract(project_path, out_dir):
         meta_name = meta_map.get(guid, (None, None, None))[0]
         label = meta_name or KNOWN_NAMES.get(name, derived or "?")
         obj_path = os.path.join(extract_dir, name + ".object")
-        payload = load_payload(obj_path)
+        raw_obj = cache.get(name + ".object")
+        payload = payload_bytes(raw_obj) if raw_obj is not None else load_payload(obj_path)
         xml = is_inline_string(payload)
         sections, left, err = parse_record_container(payload)
 
@@ -425,6 +452,11 @@ def extract(project_path, out_dir):
                     seen.add(s)
                     lines.append(s)
 
+        # 纯空白行不进产物：共享字符串表里有大量只有空白/制表符的分隔记录，
+        # 落到 pous/<对象>.txt 就是成片空行。空行没有语义，删掉不影响阅读；
+        # 注释行（// … 或 (* … *)）不是空白行，原样保留。
+        lines = [ln for ln in lines if ln.strip()]
+
         m_parent = meta_map.get(guid, (None, None, None))[1] or ""
         obj_lines.append((name, label, m_parent, idx, len(payload), mode,
                           len(content_ids), xml is not None, err or ""))
@@ -438,7 +470,7 @@ def extract(project_path, out_dir):
         if lines:
             safe = re.sub(r"[^\w一-鿿-]+", "_", label) or name[:8]
             with open(os.path.join(pous_dir, safe + ".txt"), "w", encoding="utf-8") as f:
-                f.write(f"# {label}\n# GUID: {name}\n# 模式: {mode}\n\n")
+                f.write(f"# {label}\n# GUID: {name}\n# 模式: {mode}\n")
                 f.write("\n".join(lines))
 
         report.append(f"## {label}  (`{name[:8]}`…, {mode}, {len(content_ids)} 串)")
