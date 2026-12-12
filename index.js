@@ -27,6 +27,8 @@ import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { writeSmartPack, writeSourcePack } from './assets/decode-pack.mjs'
 import { registerHmi } from './hmi.js'
 import { apply as applyLadder, maybeLadderHint } from './ladder.js'
+import { apply as applyView } from './view/index.js'
+import { platformOf } from './assets/platform.mjs'
 
 export const name = 'dsh-plc-decode'
 export const inject = ['skills', 'tools', 'commands', 'shell', 'sandboxPolicy']
@@ -138,7 +140,7 @@ function defaultArchiveDir(file, base) {
     const siblings = readdirSync(dir).filter((n) => /\.(smart|smartlib|dvp|project)$/i.test(n))
     if (siblings.length > 1) name = `${folder}_${stem}`
   } catch { /* 读不到目录就退回文件名 */ }
-  return join(archiveRootPath(base), name)
+  return join(archiveRootPath(base), platformOf(file), name)
 }
 
 /** 把命令名后的原始输入按 shell 引号规则切成参数（支持带空格路径）。 */
@@ -2836,6 +2838,9 @@ export function apply(ctx, config = {}) {
 
   // 梯形图渲染/自动成图（ladder.js）：默认关闭，/ladder on 打开。
   applyLadder(ctx, cfg)
+
+  // 右侧栏程序速览（view/）：把解码产物读成块与网络，供界面按块翻程序。只读。
+  applyView(ctx, cfg)
 
   // ── 工具一：统一入口（四格式自动识别分发）──
   ctx.tools.register({

@@ -4,7 +4,7 @@
 
 [中文](README.md) | **English**
 
-Read PLC project files directly inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH): the plugin detects the format from the file header, decodes the project into readable reports and structured data, and provides project diffing, address audits, element-level read/write analysis and ladder-logic reconstruction. The same plugin row also covers HMI projects: screens, controls, tags and addresses; for Weintek EasyBuilder Pro it reads the compiled output of the project and decodes screens, text objects, alarm events and text-library entries; for Delta DIAScreen it decodes screens, elements, addresses, texts, the picture bank and the embedded SQLite database.
+Read PLC project files directly inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH): the plugin detects the format from the file header, decodes the project into readable reports and structured data, and provides project diffing, address audits, element-level read/write analysis and ladder-logic reconstruction. Decoded programs can also be browsed block by block in a sidebar pane. The same plugin row also covers HMI projects: screens, controls, tags and addresses; for Weintek EasyBuilder Pro it reads the compiled output of the project and decodes screens, text objects, alarm events and text-library entries; for Delta DIAScreen it decodes screens, elements, addresses, texts, the picture bank and the embedded SQLite database.
 
 **Read-only**: project files are parsed, never modified.
 
@@ -112,7 +112,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 
 ## Output
 
-By default the plugin writes to `解码归档/<project folder name>/` in the **workspace** (the folder name is used rather than the file name, so same-named projects in different folders do not overwrite each other; when one folder holds several project files, `<folder>_<file>` is used). Pass `outDir` to override.
+By default the plugin writes to `解码归档/<platform layer>/<project folder name>/` in the **workspace**: the archive root holds one directory per platform (台达DVP, CoDeSys, 西门子SMART, 其他) and the project sits inside it. The folder name is used rather than the file name, so same-named projects in different folders do not overwrite each other; when one folder holds several project files, `<folder>_<file>` is used. Pass `outDir` to override.
 
 | Format | Main files |
 |---|---|
@@ -124,6 +124,15 @@ By default the plugin writes to `解码归档/<project folder name>/` in the **w
 | `.nbp` / `.mcp` | `解码报告.md` plus screen/control (or tag/alarm/strategy) JSON |
 | `.emtp` / `.exob` | `HMI解码/HMI解码报告.md` + `00-格式说明.md`, `10-画面.tsv`, `11-文字对象.tsv`, `12-报警事件.tsv`, `13-文字库.tsv`, `08-统计.json` |
 | `.dpa` | `HMI解码报告.md`, `08-统计.json`, `10-画面.tsv`, `11-元件.tsv`, `12-状态.tsv`, `13-地址表.tsv`, `14-文字.tsv`, `15-变量映射.tsv`, `16-地址引用明细.tsv`, `17-内嵌库.tsv`, `18-二进制清单.tsv`, `19-口令与权限.tsv`, `20-图片/`, `30-宏/`, `90-全量记录.jsonl` |
+
+## Sidebar overview
+
+The right sidebar gets a "PLC program" pane: it scans the session workspace's `解码归档` for decoded projects, lists blocks and networks, and shows the network you pick. It only reads decoded output and never touches project files.
+
+- The pane lists every project on its own; when a project has several decode runs it takes the newest one and shows which run and when it was decoded.
+- Blocks are listed with networks inside, in the same monospace layout as the program text; addresses carry their `〔symbol〕` names.
+- A project file found in the workspace can be decoded right from the pane; the blocks show up as soon as it finishes.
+- With nothing decoded yet, the pane says so instead of showing an empty list.
 
 ### Ladder rendering (off by default)
 
@@ -158,6 +167,8 @@ The smart `记录.json` is the input of the analysis tools (address usage, varia
 npm run check                 # syntax check
 npm run smoke                 # load the plugin and verify registrations (25 tools / 21 commands)
 npm run smoke -- <project>    # additionally decode one real project end-to-end
+npm run build:client          # rebundle the sidebar UI after editing view/entry.jsx
+npm run check:client          # verify view/client.js matches its source
 npm pack --dry-run            # inspect package contents (node_modules and publish/ must not be inside)
 ```
 
@@ -193,6 +204,17 @@ assets/stl-to-ladder.mjs     STL → ladder (used by ladder-from-stl)
 assets/smart-ladder-auto.mjs .smart auto renderer (used by ladder-auto)
 assets/pack-ladder.mjs       pack every block of a .smart project into one text-ladder file (batch rendering)
 assets/dvp-ladder.mjs        .dvp auto renderer (used by ladder-dvp)
+assets/platform.mjs          project extension → archive platform layer
+assets/dvp-quickread.mjs     address index and quick reads used by the sidebar pane
+assets/dvp-speedview.mjs     Delta instruction-sequence layout for the sidebar pane
+assets/dvp-wplview.mjs       WPLSoft instruction-table layout
+view/index.js                sidebar host routes (project list / unit body / decode on demand)
+view/scan.js                 scans the workspace for decoded projects and runs
+view/lad.js                  program body parser (程序.lad and pous/*.txt)
+view/tree.js                 project tree: object hierarchy and task assignments
+view/entry.jsx               sidebar UI source (bundled into view/client.js)
+view/client.js               sidebar UI bundle (must be committed; installs from GitHub do not build)
+scripts/build-client.mjs     bundles the sidebar UI
 scripts/smoke.mjs            smoke test
 ```
 

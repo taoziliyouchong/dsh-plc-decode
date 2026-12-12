@@ -1,17 +1,19 @@
 {
   "name": "dsh-plc-decode",
-  "version": "0.3.6",
-  "description": "在 DSH 里读工控工程文件：PLC（CoDeSys、台达、西门子 SMART）与触摸屏（西门子 WinCC flexible SMART、繁易 FStudio、欧姆龙 NB、昆仑通态 MCGS、威纶通 EasyBuilder Pro、台达 DIAScreen）里的程序、画面、控件、变量与地址，读成能查的报告与表。",
+  "version": "0.4.0",
+  "description": "在 DSH 里读工控工程文件：PLC（CoDeSys、台达、西门子 SMART）与触摸屏（西门子 WinCC flexible SMART、繁易 FStudio、欧姆龙 NB、昆仑通态 MCGS、威纶通 EasyBuilder Pro、台达 DIAScreen）里的程序、画面、控件、变量与地址，读成能查的报告与表；解出来的程序还能在侧栏按块速览。",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./view/client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "hmi.js",
     "ladder.js",
+    "view",
     "cordis.patch.yml",
     "assets",
     "!assets/codesys-tools/__pycache__",
@@ -27,6 +29,13 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
     }
   },
   "keywords": [
@@ -56,7 +65,9 @@
   ],
   "scripts": {
     "smoke": "node scripts/smoke.mjs",
-    "check": "node --check index.js && node --check hmi.js && node --check ladder.js && node --check assets/decode-pack.mjs && node --check assets/hmismart-db.mjs && node --check assets/hmi-auto-decode.mjs && node --check assets/hmismart-decode.mjs && node --check assets/hmismart-diff.mjs && node --check assets/hmismart-report.mjs && node --check assets/nb-decode.mjs && node --check assets/mcgs-decode.mjs && node --check assets/ebpro-decode.mjs && node --check assets/dpa-decode.mjs && node --check assets/smart-lad.mjs && node --check assets/smart-net-trace.mjs && node --check assets/dvp-from-list.mjs && node --check assets/smart-opcal.mjs"
+    "check": "node --check index.js && node --check hmi.js && node --check ladder.js && node --check assets/decode-pack.mjs && node --check assets/hmismart-db.mjs && node --check assets/hmi-auto-decode.mjs && node --check assets/hmismart-decode.mjs && node --check assets/hmismart-diff.mjs && node --check assets/hmismart-report.mjs && node --check assets/nb-decode.mjs && node --check assets/mcgs-decode.mjs && node --check assets/ebpro-decode.mjs && node --check assets/dpa-decode.mjs && node --check assets/smart-lad.mjs && node --check assets/smart-ladder-auto.mjs && node --check assets/smart-net-trace.mjs && node --check assets/dvp-from-list.mjs && node --check assets/smart-opcal.mjs && node --check view/index.js && node --check view/scan.js && node --check view/lad.js && node --check view/tree.js && node --check assets/platform.mjs && node --check assets/dvp-quickread.mjs && node --check assets/dvp-speedview.mjs && node --check assets/dvp-wplview.mjs",
+    "build:client": "node scripts/build-client.mjs",
+    "check:client": "node scripts/build-client.mjs --check"
   },
   "author": "taoziliyouchong",
   "license": "MIT",
@@ -67,5 +78,8 @@
   "homepage": "https://github.com/taoziliyouchong/dsh-plc-decode#readme",
   "bugs": {
     "url": "https://github.com/taoziliyouchong/dsh-plc-decode/issues"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.1"
   }
 }

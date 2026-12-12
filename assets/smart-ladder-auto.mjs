@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env node
+#!/usr/bin/env node
 /**
  * smart-ladder-auto.mjs —— .smart 工程 → 盒式文字梯形图（自动出图）
  *

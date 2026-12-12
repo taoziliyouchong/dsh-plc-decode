@@ -218,6 +218,9 @@ COMPACT_NAMES[(0x16, 0x1A)] = "AND"
 # 29 05 09 → LDI M9（003001，行首经 _to_loading 转 LDI）
 COMPACT_NAMES[(0x29, 0x0A)] = "ANI"
 COMPACT_NAMES[(0x29, 0x05)] = "ANI"
+# 补 X 页：29 09 0a → ANI X12（同族规则：0x29＝取反族、0x09＝X 页、值按八进制显示）；与 M/Y 页同判。
+# 用 WPLSoft 指令表核对；核不上就删这一行、回缺口。
+COMPACT_NAMES[(0x29, 0x09)] = "ANI"
 # 2026-11-21: 同一前缀换设备页——op 属于前缀、设备页属于 type 字节。
 #   0x24 系在 0x19（X 页）已实证为 AND；0x15(M)／0x1A(Y) 是同一前缀的相邻设备页，
 #   0x26 系同理（0x19/0x15 已实证 AND，0x1A 是 Y 页）。按「前缀判 op」展开，不新增结论。
@@ -670,6 +673,18 @@ def main():
         lines.append(f"  TypeBegin: Function={m.group(1)}")
     smt = find_all(text, "<SMT>")
     lines.append(f"  SMT 块数: {len(smt)} (程序段数)")
+    # 二进制段头（每段起首的 LD M1000 列头）另行计数。旧版 WPLSoft 不写 <SMT>
+    # 文本标记，但程序仍按这些段头分段——列模型与速览就是按它还原的。
+    # 两套判断都报出来，避免报告说 0 段、速览却分了段这种互相打脸。
+    heads = [m.start() for m in re.finditer(rb"\x12\x05\xe8\x03\x00", data)]
+    if heads:
+        counts = {}
+        for h in heads:
+            key = (h - 16498) % 60
+            counts[key] = counts.get(key, 0) + 1
+        base = max(counts.items(), key=lambda kv: kv[1])[0]
+        seg_n = sum(1 for h in heads if (h - 16498) % 60 == base)
+        lines.append(f"  二进制分段: {seg_n} 段 (列模型与速览按此还原；与上面 <SMT> 标记是两套判断)")
 
     # ---- 2. SegCmt 段落注释 ----
     seg_start = text.find("<SegCmt>")

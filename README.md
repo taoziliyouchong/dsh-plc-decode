@@ -4,7 +4,7 @@
 
 **中文** | [English](README.en.md)
 
-在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）里直接读 PLC 工程文件：按文件头自动识别格式，把工程解成可读报告与结构化数据，再基于解码结果做新旧对比、地址体检、元素级读/写判定与连线还原。同一插件行里也承接触摸屏（HMI）工程：画面、控件、变量与地址；威纶通 EasyBuilder Pro 读该工程的编译产物，解出画面、文字对象、报警事件与文字库；台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
+在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）里直接读 PLC 工程文件：按文件头自动识别格式，把工程解成可读报告与结构化数据，再基于解码结果做新旧对比、地址体检、元素级读/写判定与连线还原。解出来的程序还能在侧栏速览里按块翻。同一插件行里也承接触摸屏（HMI）工程：画面、控件、变量与地址；威纶通 EasyBuilder Pro 读该工程的编译产物，解出画面、文字对象、报警事件与文字库；台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
 
 **只读**：解析工程文件，不改动原文件。
 
@@ -119,7 +119,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 ## 输出位置
 
-默认写到**工作区**的 `解码归档/<工程所在文件夹名>/`（用文件夹名而不是工程文件名，避免不同文件夹里的同名工程互相覆盖；同一文件夹里有多个工程文件时用 `文件夹名_工程名`）。也可以在工具参数里用 `outDir` 指定。
+默认写到**工作区**的 `解码归档/<平台层>/<工程所在文件夹名>/`：根下按平台分一层（台达 DVP、CoDeSys、西门子 SMART、其他），平台层里再放工程。工程名用文件夹名而不是工程文件名，避免不同文件夹里的同名工程互相覆盖；同一文件夹里有多个工程文件时用 `文件夹名_工程名`。也可以在工具参数里用 `outDir` 指定。
 
 | 格式 | 主要产物 |
 |---|---|
@@ -131,6 +131,15 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `.nbp` / `.mcp` | `解码报告.md` + 画面/控件（或变量/报警/策略）JSON |
 | `.emtp` / `.exob` | `HMI解码/HMI解码报告.md` + `00-格式说明.md`、`10-画面.tsv`、`11-文字对象.tsv`、`12-报警事件.tsv`、`13-文字库.tsv`、`08-统计.json` |
 | `.dpa` | `HMI解码报告.md`、`08-统计.json`、`10-画面.tsv`、`11-元件.tsv`、`12-状态.tsv`、`13-地址表.tsv`、`14-文字.tsv`、`15-变量映射.tsv`、`16-地址引用明细.tsv`、`17-内嵌库.tsv`、`18-二进制清单.tsv`、`19-口令与权限.tsv`、`20-图片/`、`30-宏/`、`90-全量记录.jsonl` |
+
+## 侧栏速览
+
+侧栏右侧加一页「PLC 程序」：扫会话工作区 `解码归档` 下已解码的工程，按块列出网络，点哪段看哪段。它只读解码产物，不碰工程文件。
+
+- 面板自动列工程：同一工程解过多次就有多份跑迹，面板取程序文件最新的那一份，并把用的是哪份、什么时候解的标出来。
+- 按块翻：块内一个网络一段，等宽显示触点、指令盒与输出；地址后带〔符号名〕，与程序行的口径一致。
+- 面板里也能挑工程文件现场解码：只在工作区内、扫得到的工程文件里选，解完立刻按块出图。
+- 找不到任何解码产物时提示先解码；工作区里没有 `解码归档` 也一样。
 
 ### 梯形图（默认关闭）
 
@@ -165,6 +174,8 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 npm run check                 # 语法检查
 npm run smoke                 # 装载插件 + 核对注册面（工具 25 个 / 命令 21 个）
 npm run smoke -- <工程文件>    # 额外对一个真实工程跑端到端解码，核对产物落盘
+npm run build:client          # 改过 view/entry.jsx 后重新打包侧栏界面
+npm run check:client          # 核对 view/client.js 与源码一致
 npm pack --dry-run            # 看包里内容（node_modules、publish/ 不应进包）
 ```
 
@@ -200,6 +211,17 @@ assets/stl-to-ladder.mjs    STL → 梯形图（由 ladder-from-stl 调用）
 assets/smart-ladder-auto.mjs .smart 自动出图（由 ladder-auto 调用）
 assets/pack-ladder.mjs       .smart 全块打包成一份文字梯形图（批量出图用）
 assets/dvp-ladder.mjs       .dvp 自动出图（由 ladder-dvp 调用）
+assets/platform.mjs         工程后缀 → 归档平台层目录名
+assets/dvp-quickread.mjs    速览用的地址索引与快捷读法
+assets/dvp-speedview.mjs    速览里的台达指令序列排版
+assets/dvp-wplview.mjs      WPLSoft 指令表视图排版
+view/index.js               侧栏速览：宿主路由（工程清单 / 单元正文 / 现场解码）
+view/scan.js                扫工作区里已解码的工程与跑迹
+view/lad.js                 程序正文解析（程序.lad 与 pous/*.txt）
+view/tree.js                工程树：对象层级与任务挂载
+view/entry.jsx              侧栏界面源码（打包成 view/client.js）
+view/client.js              侧栏界面产物（必须提交，从 GitHub 装不跑构建）
+scripts/build-client.mjs    打包侧栏界面
 scripts/smoke.mjs           冒烟测试
 ```
 

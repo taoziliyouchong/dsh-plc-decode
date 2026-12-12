@@ -9,9 +9,10 @@
  * 退出码 0 表示全部通过；任一断言失败时退出码 1。
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { apply, inject, name as pluginName } from '../index.js'
 
@@ -83,6 +84,29 @@ function checkPython() {
   else console.log('  note 未找到 python：.project / .dvp 解码需要 Python 3.9+（.smart 不受影响）')
 }
 
+/**
+ * 浏览器半边：包声明、产物存在与「产物与源码一致」。
+ * 产物没提交进 git 的后果是「从 GitHub 装完界面不出现」，冒烟必须挡住。
+ */
+function checkClient() {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  if (pkg.exports?.['./client'] !== './view/client.js') fail('exports 缺 "./client": "./view/client.js"')
+  else pass('exports 声明浏览器半边')
+  const client = pkg.dsh?.client
+  if (!client || client.platform !== 'web') fail('package.json 缺 dsh.client（platform: web）')
+  else if (!Array.isArray(client.inject) || client.inject.length === 0) fail('dsh.client.inject 未声明侧栏 UI 包')
+  else pass('dsh.client 声明：' + client.inject.join(', '))
+  if (!Array.isArray(pkg.files) || !pkg.files.includes('view')) fail('files 未包含 view（界面产物不进包）')
+  else pass('files 包含 view')
+  const bundle = join(root, 'view', 'client.js')
+  if (!existsSync(bundle)) { fail('缺 view/client.js（先跑 npm run build:client）'); return }
+  if (!readFileSync(bundle, 'utf8').includes('"dsh-plc-decode"')) fail('view/client.js 外壳 id 不是 dsh-plc-decode')
+  const check = spawnSync(process.execPath, [join(root, 'scripts', 'build-client.mjs'), '--check'], { encoding: 'utf8' })
+  if (check.status !== 0) fail('view/client.js 与源码不一致：' + String(check.stderr || check.stdout).trim())
+  else pass('view/client.js 与源码一致')
+}
+
 function checkRegistrations() {
   if (tools.size !== EXPECTED_TOOLS) fail(`工具数应为 ${EXPECTED_TOOLS}，实际 ${tools.size}`)
   else pass(`工具数 ${tools.size}`)
@@ -150,6 +174,8 @@ console.log('== 装载 ==')
 await apply(ctx)
 checkPlugin()
 checkRegistrations()
+console.log('== 浏览器半边 ==')
+checkClient()
 console.log('== 依赖 ==')
 checkPython()
 console.log('== 错误路径 ==')

@@ -28,6 +28,7 @@ read_project.py — 读取 CoDeSys V3.5 / LeadSysStudio 工程文件 (.project) 
 import io
 import os
 import re
+import shutil
 import struct
 import sys
 import zipfile
@@ -303,6 +304,10 @@ KNOWN_NAMES = {
 def extract(project_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     extract_dir = os.path.join(out_dir, "extracted")
+    # 重解前先清空：工程删过对象后，旧对象的 .object/.meta 会留在缓存里，
+    # 索引与 pous 会按缓存里的文件算、比实际多。缓存是导出件，重建没有代价。
+    if os.path.isdir(extract_dir):
+        shutil.rmtree(extract_dir)
     os.makedirs(extract_dir, exist_ok=True)
 
     # 解包时每个条目留在内存，后面 meta / object 解析直接从 cache 取，
@@ -362,6 +367,9 @@ def extract(project_path, out_dir):
                 meta_map.setdefault(guid.lower(), (None, None, None))
 
     pous_dir = os.path.join(out_dir, "pous")
+    # 同 extracted：工程删过对象后，旧对象的 .txt 会留在 pous 里，索引与对象表就会比实际多。
+    if os.path.isdir(pous_dir):
+        shutil.rmtree(pous_dir)
     os.makedirs(pous_dir, exist_ok=True)
     obj_lines = []
     report = []
@@ -498,19 +506,44 @@ def extract(project_path, out_dir):
     tree_lines = ["# 项目树", "", f"来源: `{project_path}`", ""]
     root = "6470a90f-b7cb-43ac-9ae5-94b2338b4573"
     tree_visited = set()
+    # 子节点顺序照软件显示：
+    #   Application 下「文件夹/任务」在前、普通对象在后，各自按名称不区分大小写升序；
+    #   库管理器、任务配置、PLC_PRG、持久变量、跟踪这类系统与默认对象排在最后；
+    #   其余各层按名称不区分大小写升序（软件里同一层程序也是这个名字序）。
+    SYSTEM_TAIL = {"库管理器", "Task Configuration", "PLC_PRG", "PersistentVars", "Trace"}
+    child_count = {}
+    for _g, (_n, _p, _r) in meta_map.items():
+        if _p:
+            child_count[_p] = child_count.get(_p, 0) + 1
+
+    def name_key(g):
+        return label_of.get(g, "").casefold()
+
+    def parent_of(g):
+        return meta_map.get(g, (None, None, None))[1]
+
+    def app_key(g):
+        name = label_of.get(g, "")
+        if name in SYSTEM_TAIL:
+            return (2, name.casefold())
+        return (0 if child_count.get(g, 0) > 0 else 1, name.casefold())
+
+    def ordered_children(g):
+        if g == root:
+            kids = [c for c in label_of if parent_of(c) is None or parent_of(c) not in label_of]
+        else:
+            kids = [c for c in label_of if parent_of(c) == g]
+        if label_of.get(g) == "Application":
+            return sorted(kids, key=app_key)
+        return sorted(kids, key=name_key)
+
     def tree_render(g, indent):
         if g in tree_visited:
             return
         tree_visited.add(g)
         tree_lines.append("  " * indent + "- " + (label_of.get(g, g[:8])))
-        for c in sorted(label_of):
-            pc = meta_map.get(c, (None, None, None))[1]
-            if g == root:
-                # 根级对象: 父不在本工程或为根 (全零) 的都挂 ProjectRoot 下
-                if pc is None or pc not in label_of:
-                    tree_render(c, indent + 1)
-            elif pc == g:
-                tree_render(c, indent + 1)
+        for c in ordered_children(g):
+            tree_render(c, indent + 1)
     tree_render(root, 0)
     # 仍有未挂入的 (父不在本工程或为根) -> 挂到 ProjectRoot 下
     for g in sorted(label_of):

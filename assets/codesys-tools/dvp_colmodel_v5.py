@@ -706,8 +706,18 @@ def render_segment(seg, tail_after, after_out=False):
 
 
 def parse_rows(data, start):
-    heads = [m.start() for m in re.finditer(rb"\x12\x05\xe8\x03\x00", data)]
-    heads = [h for h in heads if (h - start) % 60 == 0]
+    found = [m.start() for m in re.finditer(rb"\x12\x05\xe8\x03\x00", data)]
+    # 数据区起点随保存方式整体平移几个字节（实测有工程比 16498 多几字节），
+    # 按段头自身的对齐关系校准基准：取「相对 start 的余数」里出现最多的那个，
+    # 而不是死认 (h - start) % 60 == 0——那样整个工程会被判成 0 段。
+    heads = []
+    if found:
+        counts = {}
+        for h in found:
+            key = (h - start) % 60
+            counts[key] = counts.get(key, 0) + 1
+        base = max(counts.items(), key=lambda kv: kv[1])[0]
+        heads = [h for h in found if (h - start) % 60 == base]
     rows = []
     for hi, h in enumerate(heads):
         end = heads[hi + 1] if hi + 1 < len(heads) else len(data)

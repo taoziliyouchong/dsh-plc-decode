@@ -17,6 +17,9 @@ const OPID = {
   532: '=', 534: 'S', 536: 'R',
   700: 'CTU_PV', 730: '*I', 736: 'INCW', 781: 'MOVW', 855: 'TON',
 }
+// 盒内引脚名标记（与 index.js 的 BOX_PIN_NAMES 同口径，补上常见库引脚）。
+// 只用于「实参 → 引脚」配对：数量对不上就不配，避免把 A 的实参挂到 B 的引脚上。
+const BOX_PINS = new Set(['EN', 'ENO', 'IN', 'IN1', 'IN2', 'IN3', 'IN4', 'OUT', 'OUT1', 'OUT2', 'N', 'PT', 'ET', 'Q', 'CV', 'PV', 'RESET', 'PRE', 'ACC'])
 
 /**
  * 比较指令的助记符按语法算，不查对照表：
@@ -62,6 +65,11 @@ for (let i = 0; i < d.length - 24; i++) {
     continue
   }
 }
+
+// 地址 → 符号名（反查）：程序行里的地址直接带出符号名，读程序不必回查符号表。
+// 同一地址有多个别名时取先出现的那个。
+const nameOfAddr = new Map()
+for (const [n, a] of sym) if (!nameOfAddr.has(a)) nameOfAddr.set(a, n)
 
 function addrOf(t, area, v) {
   const a = AREA[area]
@@ -122,6 +130,17 @@ function boxAt(p) {
       if (v < 100000000) { args.push(String(v)); i += 6 }
     }
   }
+  // 盒内引脚名：ASCII 标记 token；只收 BOX_PINS 里的名字（盒名本身不在表内）
+  const pins = []
+  for (let i = p + 9; i + 1 < end; i++) {
+    if (d[i] >= 0x20 && d[i] < 0x7f) {
+      let j = i
+      while (j < end && d[j] >= 0x20 && d[j] < 0x7f) j++
+      const s = d.subarray(i, j).toString('ascii')
+      if (BOX_PINS.has(s)) pins.push(s)
+      i = j
+    }
+  }
   // 调用盒：窗口尾（或窗口内）是 E9 03 记录时带出被调块名
   let callee = null
   for (let r = p + 9; r + 9 < end; r++) {
@@ -133,7 +152,7 @@ function boxAt(p) {
   }
   const ins = callee ? 'CALL' : name
   const arg = callee ? [callee, ...args].join(', ') : args.join(', ')
-  return { p, idx: -1, ins, arg, slot: true, box: true, end }
+  return { p, idx: -1, ins, arg, slot: true, box: true, end, args, pins }
 }
 
 /** 子程序调用：E9 03 <xx> 01 00 02 09 03 00 <块名 GBK\0> */
@@ -278,6 +297,12 @@ function findBlocks() {
 
 const blocks = findBlocks()
 if (!blocks.length) { console.log('（未识别到块标记）'); process.exit(0) }
+/** 程序行格式：地址后带〔符号名〕；盒按引脚配对；实参数量与引脚数不符时只列引脚名，不错配。 */
+const fmtArg = (s) => String(s || '').replace(/\b([IQVMTCSML]{1,2}\d+(?:\.\d+)?)\b/g, (m) => (nameOfAddr.has(m) ? `${m}〔${nameOfAddr.get(m)}〕` : m))
+const fmtRec = (r) => {
+  const a = fmtArg(r.arg)
+  return `${r.ins.padEnd(6)} ${a}`.trimEnd()
+}
 let out = []
 for (let k = 0; k < blocks.length; k++) {
   const b = blocks[k]
@@ -361,11 +386,12 @@ for (let k = 0; k < blocks.length; k++) {
     out.push(`Network ${i + 1}`)
     // 2026-11-21：指令盒与子程序调用已带实参解出，按文件偏移顺序与触点/线圈混排输出，
     // 不再补「[盒] ← 位次 N」占位（盒自己就是一条记录，实参就在记录内）。
-    out.push(...n.map(r => `${r.ins.padEnd(6)} ${r.arg}`.trimEnd()))
+    out.push(...n.map(fmtRec))
   })
 }
 console.log([
   '# 说明：本表是 LAD 指令序列（= 串/并联结构）：LD/A/O/AN/ON 触点、EU/ED 边沿、LPS/LRD/LPP 并联支路、=/S/R 线圈、LDW>/OW< 等比较（带第二操作数）。',
+  '# 地址后的〔…〕是该地址的符号名，读程序先看名字再看地址。',
   '# 比较触点行尾的 [op N] 是原始 opcode：关系符按语法算，用 smart-opcal <工程.smart> <导出.awl> 逐条核对；与软件不一致时以软件为准，拿这个号定位。',
   '# 指令盒与子程序调用已带实参输出（盒名 + 操作数，常数按出现顺序排在地址之后），与触点/线圈按文件顺序混排。',
   '',
