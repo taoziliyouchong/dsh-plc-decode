@@ -13,10 +13,11 @@
  *   - smart 用内嵌 Node 解码器：块级指令、操作数流、用户 + 系统符号表
  *   - 工程版本对比用纯函数 compareDecodedDirs
  *
- * 只读分析，不改动工程文件；解码产物默认写入工作区 `解码归档/<工程文件名>/`。
+ * 默认只读：解码与体检都不改动工程文件。修改侧只给格式、判据与改后体检（写文件由使用者自己执行，
+ * 改前自留备份）；解码产物默认写入工作区 `解码归档/<平台层>/<工程名>/`。
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { inflateSync } from 'node:zlib'
 import { homedir, tmpdir } from 'node:os'
@@ -2808,7 +2809,7 @@ async function runDiff(ctx, oldP, newP, signal, base) {
 
 // ───────────────────────── 应用注册 ─────────────────────────
 
-/** 随包技能：两种格式的读取方法论。模型不主动调，用户要时点名加载。 */
+/** 随包技能：读取方法论与改法规范。模型不主动调，用户要时点名加载。 */
 const SKILLS = [
   {
     name: 'plc-decode-workflow',
@@ -2824,6 +2825,11 @@ const SKILLS = [
     name: 'delta-dvp-workflow',
     description: '台达 DVP 工程解码与编程辅助：读 .dvp→解码报告→按段/器件/指令理解程序，含指令编码速查与已知边界。读 .dvp 工程前加载。',
     file: 'delta-dvp-workflow.md',
+  },
+  {
+    name: 'codesys-edit-workflow',
+    description: '直接改 CoDeSys .project 的方法：容器与记录容器结构（9 字节小端整数、字符串表索引、cfg 末项是记录数、末条记录不带终止符）、先能逐字节重建才允许改的两条判据、现成解析与重建实现、用编辑器脚本引擎整段写正文、改后容器体检与软件打开验证、已知边界。要动工程文件内容（删空行、删声明、改文本、调记录、加对象）时加载。',
+    file: 'codesys-edit-workflow.md',
   },
 ]
 
@@ -3449,6 +3455,434 @@ export function apply(ctx, config = {}) {
     },
   })
 
+/** 编辑器可执行文件的候选位置：参数 → 环境变量 → 本机安装目录。 */
+function findEditor(explicit) {
+  const cands = []
+  if (explicit) cands.push(explicit)
+  if (process.env.LEADSYS_STUDIO_EXE) cands.push(process.env.LEADSYS_STUDIO_EXE)
+  for (const root of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']]) {
+    if (root) cands.push(join(root, 'Leadshine', 'CODESYS', 'Common', 'LeadSys Studio.exe'))
+  }
+  for (const c of cands) {
+    if (c && existsSync(c)) return c
+  }
+  return null
+}
+
+
+/** 编辑器 profile 名：参数 → 环境变量 → 安装目录 Profiles 里第一份 .profile。 */
+function findProfile(exe, explicit) {
+  if (explicit) return explicit
+  if (process.env.LEADSYS_PROFILE) return process.env.LEADSYS_PROFILE
+  const base = join(dirname(exe), '..', 'Profiles')
+  try {
+    const f = readdirSync(base).find(n => n.toLowerCase().endsWith('.profile'))
+    if (f) return f.replace(/\.profile$/i, '')
+  } catch {
+    /* 没有 Profiles 目录就交给调用方传 profile */
+  }
+  return null
+}
+
+
+const OPEN_SCRIPT = (probe, resFile) => `# -*- coding: utf-8 -*-
+RES = r'''${resFile}'''
+
+
+def w(msg):
+    try:
+        f = open(RES, 'a')
+        f.write(msg + '\\n')
+        f.close()
+    except Exception:
+        pass
+
+
+try:
+    f = open(RES, 'w')
+    f.write('START\\n')
+    f.close()
+except Exception:
+    pass
+
+try:
+    pr = projects.open(r'''${probe}''')
+    w('OPENED')
+    try:
+        pr.close()
+    except BaseException:
+        pass
+except BaseException, e:
+    w('FAILED :: %s' % e)
+
+system.exit(0)
+`
+
+
+const SET_TEXT_SCRIPT = (projPath, pouName, actionName, bodyFile, declFile, logFile) => String.raw`# -*- coding: utf-8 -*-
+import io
+PROJ = r'''${projPath}'''
+POU = u'''${pouName}'''
+ACTION = u'''${actionName}'''
+BODY_FILE = r'''${bodyFile}'''
+DECL_FILE = r'''${declFile}'''
+LOG = r'''${logFile}'''
+
+
+def log(m):
+    try:
+        f = io.open(LOG, 'a', encoding='utf-8')
+        f.write(m + u'\n')
+        f.close()
+    except Exception:
+        pass
+
+
+def last(x):
+    try:
+        if isinstance(x, list):
+            return x[-1]
+    except Exception:
+        pass
+    try:
+        if type(x).__name__.startswith('List'):
+            return list(x)[-1]
+    except Exception:
+        pass
+    return x
+
+
+f = io.open(LOG, 'w', encoding='utf-8')
+f.write(u'START\n')
+f.close()
+try:
+    body = io.open(BODY_FILE, 'r', encoding='utf-8').read()
+    decl = u''
+    if DECL_FILE:
+        decl = io.open(DECL_FILE, 'r', encoding='utf-8').read()
+    proj = projects.open(PROJ)
+    app = proj.active_application
+    pou = last(app.find(POU, True))
+    log(u'pou=%s' % pou.guid)
+    target = pou
+    if ACTION:
+        target = last(pou.find(ACTION))
+        log(u'action=%s' % target.guid)
+    if decl:
+        d = target.textual_declaration
+        t = d.text
+        d.remove(0, len(t))
+        d.insert(0, decl)
+        log(u'decl %d -> %d' % (len(t), d.length))
+    impl = target.textual_implementation
+    t2 = impl.text
+    impl.remove(0, len(t2))
+    impl.insert(0, body)
+    log(u'impl %d -> %d' % (len(t2), impl.length))
+    proj.save()
+    log(u'SAVED')
+    proj.close()
+    log(u'CLOSED')
+except BaseException, e:
+    log(u'ERROR :: %s' % e)
+system.exit(0)
+`
+
+
+const LIBS_SCRIPT = (projPath) => String.raw`# -*- coding: utf-8 -*-
+import io
+PROJ = r'''${projPath}'''
+
+
+try:
+    proj = projects.open(PROJ)
+    proj.close()
+except BaseException:
+    pass
+system.exit(0)
+`
+
+
+  // ── 工具：改后容器体检（就地改工程必跑）──
+  ctx.tools.register({
+    name: 'codesys-edit-check',
+    description: '改完 .project 后的容器体检：核对 zip 条目名序列、压缩方式、条目属性是否与基线一致，并列出与基线字节不同的条目。重写 zip 时换了压缩方式、改了条目属性、或改错了对象，都在这里露出来——这类偏差会让 LeadSys Studio 打开时断言失败（BinaryWriter 反序列化）。就地改工程时把改前副本传给 baseline。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '改后的 .project 路径' },
+        baseline: { type: 'string', description: '改前副本（基线），必填' },
+      },
+      required: ['file', 'baseline'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          text: { type: 'string' },
+        },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      try {
+        const { abs, dir, kind } = requireProject(args.file, '用法: codesys-edit-check{file=<改后工程>, baseline=<改前副本>}')
+        if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
+        const base = resolve(args.baseline)
+        if (!existsSync(base)) throw new Error(`基线不存在: ${args.baseline}`)
+        const r = await runPy(ctx, 'check_edit.py', [abs, '--baseline', base, '--only', 'zip-format'], dir,
+          exec && exec.signal ? exec.signal : undefined)
+        return { ok: r.ok, text: r.text }
+      } catch (error) {
+        return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
+      }
+    },
+  })
+
+  // ── 工具：整段写 POU / action 正文（脚本引擎字符偏移）──
+  ctx.tools.register({
+    name: 'codesys-set-text',
+    description: '把一段 ST 正文整体写进 .project 的 POU（或它的 action）：走 LeadSys 脚本引擎的 text_document 字符偏移接口（remove(0,len) 清空 + insert(0,text) 写入），由 IDE 自己序列化保存。手写 zip 或 import_xml 改同名 POU 都会被 IDE 断言/静默忽略，这条是唯一稳妥的改文本方式。改完用 codesys-edit-check 复核容器、再解码核对内容。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '工程 .project 路径' },
+        pou: { type: 'string', description: 'POU 名（如 P30_锁机）' },
+        text: { type: 'string', description: '要写入的实现正文（整段，覆盖原内容）' },
+        action: { type: 'string', description: '可选：写进该 POU 下的 action（如 A_01_锁机）' },
+        decl: { type: 'string', description: '可选：同时整体替换声明段（含 PROGRAM … END_VAR），action 不支持' },
+        exe: { type: 'string', description: '可选：LeadSys Studio 可执行文件路径' },
+        profile: { type: 'string', description: '可选：编辑器 profile 名' },
+      },
+      required: ['file', 'pou', 'text'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const { abs, dir, kind } = requireProject(args.file, '用法: codesys-set-text{file,pou,text} [action] [decl]')
+      if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
+      const exe = findEditor(args.exe)
+      if (!exe) return { ok: false, text: '没找到 LeadSys Studio：传 exe 参数或设 LEADSYS_STUDIO_EXE。' }
+      const profile = findProfile(exe, args.profile)
+      if (!profile) return { ok: false, text: '没认出编辑器 profile：传 profile 参数或设 LEADSYS_PROFILE。' }
+      const tmp = mkdtempSync(join(tmpdir(), 'dsh-set-text-'))
+      try {
+        const bodyFile = join(tmp, 'body.txt')
+        writeFileSync(bodyFile, args.text, 'utf8')
+        const declFile = args.decl ? join(tmp, 'decl.txt') : ''
+        if (declFile) writeFileSync(declFile, args.decl, 'utf8')
+        const logFile = join(tmp, 'log.txt')
+        const scriptFile = join(tmp, 'set_text.py')
+        writeFileSync(scriptFile, SET_TEXT_SCRIPT(abs, args.pou, args.action || '', bodyFile, declFile, logFile), 'utf8')
+        const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
+        const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
+        const spec = ctx.shell.resolve({
+          command: cmd,
+          workdir: dirname(exe),
+          timeoutMs: 240000,
+          ...(policy ? { sandboxPolicy: policy } : {}),
+          ...(exec && exec.signal ? { signal: exec.signal } : {}),
+        })
+        await shellResult(ctx, spec)
+        let log = ''
+        try {
+          log = readFileSync(logFile, 'utf8')
+        } catch {
+          log = '(脚本没有写日志)'
+        }
+        const saved = /SAVED/.test(log)
+        const err = /ERROR :: (.*)/.exec(log)
+        const lines = log.trim().split(/\r?\n/).filter(l => /^(pou|action|decl|impl|SAVED|CLOSED|ERROR)/.test(l))
+        const head = saved ? '✅ 已写入并保存' : '❌ 写入未完成'
+        return {
+          ok: saved,
+          text: `${head}：${args.pou}${args.action ? ' / ' + args.action : ''}\n${lines.join('\n')}\n${err ? '\n失败原因：' + err[1] : ''}\n\n改完用 codesys-edit-check 复核容器，或重新解码核对正文。`,
+        }
+      } catch (error) {
+        return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
+      } finally {
+        try {
+          rmSync(tmp, { recursive: true, force: true })
+        } catch {
+          /* 临时目录删不掉不影响结论 */
+        }
+      }
+    },
+  })
+
+  // ── 工具：库管理器缺库检查（跑 IDE，解析「不能打开库」）──
+  ctx.tools.register({
+    name: 'codesys-libs',
+    description: '查工程引用的库在本机能不能加载：用 LeadSys 无界面打开一次工程，抓编辑器报的「不能打开库 #名称（原因）」并列表。IDE 里编译前先知道缺哪些库，比等一堆未定义符号再找原因快。只读，不改工程。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '工程 .project 路径' },
+        exe: { type: 'string', description: '可选：LeadSys Studio 可执行文件路径' },
+        profile: { type: 'string', description: '可选：编辑器 profile 名' },
+        timeoutSeconds: { type: 'number', description: '可选：超时秒数，默认 180' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const { abs, dir, kind } = requireProject(args.file, '用法: codesys-libs{file=<工程.project>}')
+      if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
+      const exe = findEditor(args.exe)
+      if (!exe) return { ok: false, text: '没找到 LeadSys Studio：传 exe 参数或设 LEADSYS_STUDIO_EXE。' }
+      const profile = findProfile(exe, args.profile)
+      if (!profile) return { ok: false, text: '没认出编辑器 profile：传 profile 参数或设 LEADSYS_PROFILE。' }
+      const tmp = mkdtempSync(join(tmpdir(), 'dsh-libs-'))
+      try {
+        const scriptFile = join(tmp, 'libs.py')
+        writeFileSync(scriptFile, LIBS_SCRIPT(abs), 'utf8')
+        const timeout = Math.max(30, Math.min(600, Number(args.timeoutSeconds) || 180)) * 1000
+        const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
+        const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
+        const spec = ctx.shell.resolve({
+          command: cmd,
+          workdir: dirname(exe),
+          timeoutMs: timeout,
+          ...(policy ? { sandboxPolicy: policy } : {}),
+          ...(exec && exec.signal ? { signal: exec.signal } : {}),
+        })
+        const res = await shellResult(ctx, spec)
+        const errText = String(res.stderr?.text ?? '') + '\n' + String(res.stdout?.text ?? '')
+        const missMap = new Map()
+        const re = /不能打开库'#([^']+)'\.?\(原因[:：]\s*([^)）]+)[)）]/g
+        let m
+        while ((m = re.exec(errText)) !== null) {
+          if (!missMap.has(m[1])) missMap.set(m[1], m[2].trim())
+        }
+        if (missMap.size === 0) {
+          return { ok: true, text: `✅ 库全部能加载：${basename(abs)}` }
+        }
+        const rows = [...missMap.entries()].map(([lib, why]) => `- ${lib}：${why}`)
+        return {
+          ok: false,
+          text: `❌ ${missMap.size} 个库加载失败（${basename(abs)}）：\n${rows.join('\n')}\n\n处理：缺库就装对应版本的库；不再用的库在库管理器里删掉引用，别留着它让编译一直红。`,
+        }
+      } catch (error) {
+        return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
+      } finally {
+        try {
+          rmSync(tmp, { recursive: true, force: true })
+        } catch {
+          /* 临时目录删不掉不影响结论 */
+        }
+      }
+    },
+  })
+
+  // ── 工具：用软件自己验证能不能打开 ──
+  ctx.tools.register({
+    name: 'codesys-open-check',
+    description: '用 LeadSys Studio 自己无界面打开一个 .project，验证它真的能被软件加载（改完必跑）：返回「能打开」或软件给出的原始错误（例如「找不到序列化器」）。手工拼、跨工程搬来的对象文件会让整个工程打不开，静态检查看不出的问题只有这一步能兜住。编辑器路径与 profile 取参数、环境变量 LEADSYS_STUDIO_EXE／LEADSYS_PROFILE，或自动在安装目录找。打开的是临时副本，不动原路径上的工程。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '要验证的 .project 路径' },
+        exe: { type: 'string', description: '可选：LeadSys Studio 可执行文件路径' },
+        profile: { type: 'string', description: '可选：编辑器 profile 名（如安装目录 Profiles 下 .profile 文件的文件名）' },
+        timeoutSeconds: { type: 'number', description: '可选：等待打开的超时秒数，默认 240' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          text: { type: 'string' },
+        },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const { abs } = requireProject(args.file, '用法: codesys-open-check{file=<工程.project>}')
+      const exe = findEditor(args.exe)
+      if (!exe) {
+        return {
+          ok: false,
+          text: '没找到 LeadSys Studio：给它传 exe 参数，或设环境变量 LEADSYS_STUDIO_EXE。',
+        }
+      }
+      const profile = findProfile(exe, args.profile)
+      if (!profile) {
+        return {
+          ok: false,
+          text: `没认出编辑器 profile：传 profile 参数，或设环境变量 LEADSYS_PROFILE（在 ${join(dirname(exe), '..', 'Profiles')} 里找 .profile 文件的文件名）。`,
+        }
+      }
+      const tmp = mkdtempSync(join(tmpdir(), 'dsh-open-check-'))
+      try {
+        const probe = join(tmp, 'probe.project')
+        cpSync(abs, probe)
+        const resFile = join(tmp, 'result.txt')
+        const scriptFile = join(tmp, 'open_check.py')
+        writeFileSync(scriptFile, OPEN_SCRIPT(probe, resFile), 'utf8')
+        const timeout = Math.max(30, Math.min(900, Number(args.timeoutSeconds) || 240)) * 1000
+        // --noUI 下编辑器要求 profile 与脚本路径带着引号传进去；PowerShell 直接 & 调用会把内层引号吃掉，
+        // 用 Start-Process -ArgumentList 才留得住。
+        const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
+        const policy = ctx.sandboxPolicy && exec && exec.agent
+          ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
+          : undefined
+        const spec = ctx.shell.resolve({
+          command: cmd,
+          workdir: dirname(exe),
+          timeoutMs: timeout,
+          ...(policy ? { sandboxPolicy: policy } : {}),
+          ...(exec && exec.signal ? { signal: exec.signal } : {}),
+        })
+        const res = await shellResult(ctx, spec)
+        const raw = existsSync(resFile) ? readFileSync(resFile, 'utf8').trim() : ''
+        const lines = raw.split(/\r?\n/).filter(Boolean)
+        const opened = lines.includes('OPENED')
+        const failed = lines.find(l => l.startsWith('FAILED'))
+        if (opened && !failed) {
+          return { ok: true, text: `✅ 软件自己打开通过：${basename(abs)}` }
+        }
+        const detail = failed
+          ? failed.replace(/^FAILED\s*::\s*/, '')
+          : `没有拿到打开结果（编辑器退出码 ${res.exitCode}${res.timedOut ? '，超时' : ''}）；可能是 profile 不对或被弹窗挡住。`
+        return { ok: false, text: `❌ 软件打不开：${basename(abs)}\n${detail}` }
+      } catch (error) {
+        return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
+      } finally {
+        try {
+          rmSync(tmp, { recursive: true, force: true })
+        } catch {
+          /* 临时目录删不掉不影响结论 */
+        }
+      }
+    },
+  })
+
   ctx.commands.register({
     name: 'smart-lad',
     description: 'S7-200 SMART 连线还原：打印某块每网络的 LAD 指令序列（串/并联/边沿/比较/盒）',
@@ -3624,6 +4058,30 @@ export function apply(ctx, config = {}) {
         const check = await runPy(ctx, 'check_project.py', [join(outd, 'pous')], dir, signal)
         if (!check.ok) throw new Error(check.text)
         return { kind: 'success', text: `校验完成（源码目录 ${outd}）:\n\n${check.text}` }
+      } catch (error) {
+        return { kind: 'error', text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
+      }
+    },
+  })
+
+  ctx.commands.register({
+    name: 'codesys-verify',
+    description: '改后体检一个 .project 工程：记录容器结构、对象成对、任务调用项、持久变量三处一致、空 VAR 段、地址位级交叉、标识符一致性；给第二个参数（原件）时再比对变量集合与原件指纹',
+    input: { hint: '<改后.project 路径> [原件.project 路径]' },
+    handler: async ({ rawInput, signal }) => {
+      const parts = splitArgs(rawInput)
+      try {
+        const { abs, dir, kind } = requireProject(parts[0], '用法: /codesys-verify <改后.project 路径> [原件.project 路径]')
+        if (kind === 'dvp') throw new Error('体检仅支持 .project（CoDeSys V3.5）工程；.dvp 请用 /dvp-read 解码。')
+        const args = [abs]
+        if (parts[1]) {
+          const orig = resolve(parts[1])
+          if (!existsSync(orig)) throw new Error(`原件不存在: ${parts[1]}`)
+          args.push('--orig', orig)
+        }
+        const check = await runPy(ctx, 'check_edit.py', args, dir, signal)
+        if (!check.ok) throw new Error(check.text)
+        return { kind: 'success', text: `改后体检（${basename(abs)}）：\n\n${check.text}` }
       } catch (error) {
         return { kind: 'error', text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
       }

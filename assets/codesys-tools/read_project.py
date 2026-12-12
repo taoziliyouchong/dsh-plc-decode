@@ -164,6 +164,8 @@ def parse_record_container(payload):
                 return sections, p[i:], f"no term rec{r} A={A} B={B} byte={p[i]:02x}"
             recs.append((A, B))
         sections.append((config, recs))
+    if not sections:
+        return [], p, "leaf type"
     return sections, b"", None
 
 
@@ -210,7 +212,16 @@ def parse_task_config(payload, strings):
 
 ZERO_GUID = "00000000-0000-0000-0000-000000000000"
 META_PARENT_MARK = 1468   # 'd9b2b2cc-...' 系统 GUID, 标记"文件夹父节点"字段
+PARENT_MARK_GUID = "d9b2b2cc-ea99-4c3b-aa42-1e5c49e65b84"
 APP_REF = 57              # 'ff8d0207-...' Application (Plc Logic)
+
+
+def guid_ref(ref, strings):
+    """ref 指向 GUID 字符串时返回小写 GUID，否则 None。"""
+    if not (0 <= ref < len(strings)):
+        return None
+    s = decode(strings[ref]).strip().lower()
+    return s if (len(s) == 36 and "-" in s and s != ZERO_GUID) else None
 
 
 def parse_meta(meta, self_guid_lower, strings):
@@ -244,9 +255,12 @@ def parse_meta(meta, self_guid_lower, strings):
     # 父: 1468 段优先, 否则 self 后第一个 varint
     parent_ref = None
     for j, v in enumerate(refs):
-        if v == META_PARENT_MARK and j + 1 < len(refs):
+        marked = v == META_PARENT_MARK or guid_ref(v, strings) == PARENT_MARK_GUID
+        if not marked or j + 1 >= len(refs):
+            continue
+        if guid_ref(refs[j + 1], strings) is not None:
             parent_ref = refs[j + 1]
-            break
+        break
     if parent_ref is None and self_pos is not None and self_pos + 1 < len(refs):
         parent_ref = refs[self_pos + 1]
     # 对象名: self 后第一个有意义字符串 (跳过 57/父GUID/空/True)

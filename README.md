@@ -6,7 +6,7 @@
 
 在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）里直接读 PLC 工程文件：按文件头自动识别格式，把工程解成可读报告与结构化数据，再基于解码结果做新旧对比、地址体检、元素级读/写判定与连线还原。解出来的程序还能在侧栏速览里按块翻。同一插件行里也承接触摸屏（HMI）工程：画面、控件、变量与地址；威纶通 EasyBuilder Pro 读该工程的编译产物，解出画面、文字对象、报警事件与文字库；台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
 
-**只读**：解析工程文件，不改动原文件。
+**默认只读**：解码、对比、体检都不改动原文件。修改侧（`.project`）只给格式、判据与参考实现，写文件由你执行——改前自留备份，改完用 `/codesys-verify` 体检，能不能被软件打开仍要人打开确认。
 
 ## 支持的工程文件
 
@@ -80,6 +80,10 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `dvp-device-usage` | 某器件（`M100` / `D200` / `T0`）在第几段第几条指令出现 |
 | `dvp-free-space` | 器件占用与连续空闲段：加功能该用哪个地址 |
 | `dvp-diff` | 新旧两个 `.dvp` 差在哪：段数、指令数、首个不同指令 |
+| `codesys-edit-check` | 改后容器体检：与基线比 zip 条目序列、压缩方式与条目属性，并列出字节不同的条目（就地改工程必跑） |
+| `codesys-set-text` | 用 LeadSys Studio 脚本引擎整段写 POU／action 的正文与声明，由 IDE 自己保存 |
+| `codesys-libs` | 让编辑器无界面打开一次，列出「不能打开库」的原文（编译前先知道缺哪些库） |
+| `codesys-open-check` | 用编辑器自己打开临时副本，回答「软件能不能加载」（改完必跑） |
 
 ### 斜杠命令（人直接执行）
 
@@ -91,6 +95,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `/dvp-read <工程>` | 台达 DVP 结构与指令表报告 |
 | `/smart-read <.smart/.smartlib> [输出目录]` | SMART 工程 / 库解码 |
 | `/codesys-check <工程>` | 解码 `.project` 后做等价编译静态校验（结构体 / 调用 / 地址唯一 / 未声明符号） |
+| `/codesys-verify <改后工程> [原件]` | 改后体检：记录容器结构、对象成对、任务调用项、持久变量三处、空 VAR 段、地址位级交叉、标识符；给原件时再比对变量集合与原件指纹 |
 | `/codesys-diff <旧> <新>` | CoDeSys 新旧对比 |
 | `/smart-diff <旧> <新>` | SMART 新旧对比 |
 | `/smart-free-space <.smart>` | 地址占用与空闲段 |
@@ -114,6 +119,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `plc-decode-workflow` | 解码总纲：先要导出件再啃字节、判定要配核对件、CoDeSys 两处易读错、新格式的通用流程 |
 | `smart-read-project-workflow` | `.smart` / `.smartlib` 的读取方法论：容器→块→指令→操作数→符号表、格式常量、读写判定与边界 |
 | `delta-dvp-workflow` | `.dvp` 的解读流程、指令编码速查、已知边界 |
+| `codesys-edit-workflow` | 直接改 `.project` 的方法：容器与记录容器格式、两条「先能还原才改」的判据、现成解析/重建实现、改后体检与已知边界 |
 | `hmi-decode-workflow` | 触摸屏各格式的读取流程（`.hmismart` 数据库直读、`.dpa` 等） |
 | `ladder-workflow` | 文字梯形图的排版规范与自动成图 |
 
@@ -158,7 +164,21 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 `.smart` 的 `记录.json` 同时是各分析工具（地址占用、变量使用等）的输入，也是识别「已解码目录」的凭据；解码报告头部带**源文件指纹**（文件大小 + 修改时间），工程换版本后先核对指纹再用旧报告。
 
+## 改程序（修改侧，`.project`）
+
+只对 CoDeSys V3.5 系的 `.project`：删空行、改文本、删声明、调任务调用项、三处同步清持久变量；文本还能交给编辑器自己写。给的是格式与判据，不给固定按钮——改什么由当下这件事定，能不能改由两条判据定：每个对象解析后能逐字节重建，才允许改；改完能重新解码读回，才算改对。写文件由你执行，改前自留备份。
+
+- 规范：随包技能 `codesys-edit-workflow`（点名加载），写清容器与记录容器格式、末条记录不带终止符、插入文本行只动字符串表与目标 section、删除对象的成对与调用项同步、持久变量三处。
+- 参考实现：`assets/codesys-tools/quick_edit.py`——可 import 后写自己的改法（`read_varint` / `split_file` / `load_strings` / `parse_container` / `build_container`）；命令行 `--check` 只做重建自检（不写文件），`--strip-blank` 是「删空行」这一个改法的示例。
+- 用编辑器写正文：`codesys-set-text` 把这台机器的 LeadSys Studio 以 `--noUI --runscript` 拉起来，走脚本引擎的字符偏移接口整段改写 POU（或 action）的正文与声明，由 IDE 自己序列化保存——手工拼 zip 或 import_xml 改同名 POU 会被断言或静默忽略。
+- 改后体检：`/codesys-verify <改后工程> [原件]`（检查项 `structure` / `objpair` / `storefmt` / `taskcalls` / `orphans` / `persistent` / `emptyseg` / `addrspan` / `identref` / `varset` / `indent` / `zip-format`，`--list` 看清单、`--only` / `--skip` 挑项、`--extra` 加载外部检查）；`codesys-edit-check` 用改前副本当基线，专查 zip 条目序列、压缩方式与属性有没有变。
+- 库与打开验证：`codesys-libs` 让编辑器无界面打开一次工程、抓「不能打开库」的原文；`codesys-open-check` 用临时副本让编辑器自己打开，回答「能不能加载」——手工拼对象、跨工程搬文件这类静态检查看不出的问题，只有这一步能兜住。
+- 编辑器位置：这几个工具要本机的 LeadSys Studio；路径与 profile 取工具参数、环境变量 `LEADSYS_STUDIO_EXE` / `LEADSYS_PROFILE`，或在安装目录 `CODESYS\Common` 下找。找不到时报一句缺什么，不猜路径。
+- 能不能被软件打开只有软件能答：解码器过得去不等于编辑器能加载；改完必须由人打开确认。工程被软件保存过之后，先重新解码再谈后续，别拿改完那次的结果当现状。
+
 ## 已知边界
+
+- 改程序：只覆盖 `.project`（CoDeSys V3.5 系，含 LeadSysStudio 保存的工程）；台达 `.dvp`、西门子 `.smart` 结构不同，不适用。改 `A` 值、`cfg` 里除记录数以外的项、`type` 都未验证；共享字符串表不要删条目（索引一动全工程错位）；工程根对象（ProjectRoot）里的用户与密码哈希别动。
 
 - 触摸屏工程：`.hmismart` 是 SQL Server 数据库文件，画面 / 元件 / 文本的归属链从表里 join 出来；本机没有 LocalDB 时退回二进制扫描，只能出对象名与无归属文本，拿不到画面归属。旁系 `{{GUID}}.data`（ES2RT 序列化流）仍可补变量名、控件名与绑定候选。繁易工程若没建变量，控件地址只在 `Bin\fshmi.bin` 的动作表里；昆仑通态工程需本机有 `.mcp` 样本才能验证。
 - 威纶通 EasyBuilder Pro：`.emtp` 本体压缩加密，只能读同工程的编译产物 `.exob`，表里反映的是**编译当时**的工程（工程改过要先重新编译）；编译产物只带源语言，没有译文。画面归属由对象流分段推定，表里的 x/y/w/h 是文字框度量，不是画面坐标。
@@ -172,7 +192,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 ```sh
 npm run check                 # 语法检查
-npm run smoke                 # 装载插件 + 核对注册面（工具 25 个 / 命令 21 个）
+npm run smoke                 # 装载插件 + 核对注册面（工具 29 个 / 命令 22 个）
 npm run smoke -- <工程文件>    # 额外对一个真实工程跑端到端解码，核对产物落盘
 npm run build:client          # 改过 view/entry.jsx 后重新打包侧栏界面
 npm run check:client          # 核对 view/client.js 与源码一致
@@ -193,6 +213,10 @@ assets/plc-decode-workflow.md 解码总纲（技能正文）
 assets/delta-dvp-workflow.md 台达 DVP 读取与编程辅助（技能正文）
 assets/smart-net-trace.mjs  网络轨迹脚本（由 smart-net-trace 工具调用）
 assets/codesys-tools/       CoDeSys / DVP 解码 Python 脚本（只用标准库）
+assets/codesys-tools/check_project.py  解码后的静态语义校验（`/codesys-check` 用）
+assets/codesys-tools/check_edit.py     改后体检（记录结构/对象成对/任务调用/持久变量/地址交叉）
+assets/codesys-tools/quick_edit.py     .project 改动的参考实现（解析/重建/删空行示例）
+assets/codesys-edit-workflow.md  改程序的规范（技能正文）
 assets/hmismart-db.mjs      .hmismart 数据库直读（附加 LocalDB 查表，出画面/元件/文本/变量）
 assets/hmismart-db.ps1      上一条的 PowerShell 半部（复制 + 附加 + 导出 TSV）
 assets/hmismart-decode.mjs  .hmismart 二进制扫描兜底（结构表 + .data 名字/绑定/类型表）

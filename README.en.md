@@ -6,7 +6,7 @@
 
 Read PLC project files directly inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH): the plugin detects the format from the file header, decodes the project into readable reports and structured data, and provides project diffing, address audits, element-level read/write analysis and ladder-logic reconstruction. Decoded programs can also be browsed block by block in a sidebar pane. The same plugin row also covers HMI projects: screens, controls, tags and addresses; for Weintek EasyBuilder Pro it reads the compiled output of the project and decodes screens, text objects, alarm events and text-library entries; for Delta DIAScreen it decodes screens, elements, addresses, texts, the picture bank and the embedded SQLite database.
 
-**Read-only**: project files are parsed, never modified.
+**Read-only by default**: decoding, diffing and checking never modify the source files. The editing side (`.project`) ships the format, the criteria and a reference implementation only — you perform the write yourself, keep your own backup first, run `/codesys-verify` afterwards, and only the editor can tell whether it opens.
 
 ## Supported files
 
@@ -73,6 +73,10 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `ladder-dvp` | Delta `.dvp` → text ladder, optionally limited to a line range |
 | `ladder-from-stl` | Statement list (STL) → text ladder plus a mechanical explanation per network |
 | `ladder-render` | Render a network description (spec JSON) into the fixed text-ladder layout |
+| `codesys-edit-check` | Post-edit container check: compare zip entry order, compression and attributes against a baseline, list byte-different entries (run after editing in place) |
+| `codesys-set-text` | Write a POU/action body and declaration through the LeadSys Studio script engine, saved by the IDE itself |
+| `codesys-libs` | Open the project headlessly once and list the editor's "cannot open library" messages (know the missing libraries before compiling) |
+| `codesys-open-check` | Have the editor itself open a temporary copy and answer "can the IDE load it" (run after every edit) |
 
 ### Slash commands
 
@@ -84,6 +88,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `/dvp-read <project>` | Delta DVP structure and instruction-table report |
 | `/smart-read <.smart/.smartlib> [outDir]` | Decode a SMART project or library |
 | `/codesys-check <project>` | Decode a `.project`, then run an equivalent static compile check |
+| `/codesys-verify <edited project> [original]` | Post-edit check: record containers, object pairs, task calls, persistent-variable triples, empty VAR segments, bit-level address overlaps, identifier references; with the original it also diffs the variable set and checks the original's fingerprint |
 | `/codesys-diff <old> <new>` | CoDeSys project diff |
 | `/smart-diff <old> <new>` | SMART project diff |
 | `/smart-free-space <.smart>` | Address usage and free ranges |
@@ -107,6 +112,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `plc-decode-workflow` | Decoding ground rules: get the export first, pair every judgement with a check, two CoDeSys traps, a route for new formats |
 | `smart-read-project-workflow` | Reading .smart / .smartlib: container → blocks → instructions → operands → symbol tables, format constants, read/write judgement and limits |
 | `delta-dvp-workflow` | Reading .dvp: decoding flow, instruction-encoding reference, known limits |
+| `codesys-edit-workflow` | Editing `.project`: container and record-container format, the two "rebuild byte-for-byte before editing" criteria, a working parse/build implementation, post-edit checks and known limits |
 | `hmi-decode-workflow` | Reading HMI formats (.hmismart database read, .dpa, …) |
 | `ladder-workflow` | Ladder text layout rules and auto-rendering |
 
@@ -151,7 +157,21 @@ Add `archiveDir` to this plugin's row in the profile `cordis.patch.yml` (`$DSH_H
 
 The smart `记录.json` is the input of the analysis tools (address usage, variable usage, …) and also the marker that identifies a decoded directory. The report header carries a **source fingerprint** (file size + mtime); re-check it after the project changes.
 
+## Editing projects (`.project`)
+
+CoDeSys V3.5 `.project` only: strip blank lines, change text, remove declarations, adjust task call entries, remove persistent variables in all three places; text can also be written by the editor itself. The package ships the format and the criteria, not fixed buttons — what to change is up to the task at hand, and whether it may be changed is decided by two criteria: an object may only be touched after it can be rebuilt byte-for-byte from the parse; the result must decode back correctly. You perform the write, with your own backup first.
+
+- Spec: the bundled skill `codesys-edit-workflow` (load by name) — container and record-container format, last record has no terminator, inserting text touches only the string table and the target section, deleting objects keeps `.object`/`.meta` pairs and the task call count in sync, persistent variables live in three places.
+- Reference implementation: `assets/codesys-tools/quick_edit.py` — import it and write your own edit (`read_varint` / `split_file` / `load_strings` / `parse_container` / `build_container`); `--check` only rebuilds and compares (writes nothing), `--strip-blank` is one example of an edit.
+- Writing text through the editor: `codesys-set-text` launches the local LeadSys Studio with `--noUI --runscript`, rewrites the whole body and declaration of a POU (or action) through the script engine's character-offset API, and lets the IDE save it — hand-built zips and `import_xml` on an existing POU get asserted or silently ignored.
+- Post-edit check: `/codesys-verify <edited project> [original]` (checks `structure` / `objpair` / `storefmt` / `taskcalls` / `orphans` / `persistent` / `emptyseg` / `addrspan` / `identref` / `varset` / `indent` / `zip-format`; `--list`, `--only` / `--skip`, `--extra` to extend); `codesys-edit-check` compares against the pre-edit copy for zip entry order, compression and attributes.
+- Libraries and open check: `codesys-libs` opens the project headlessly and reports the editor's "cannot open library" text; `codesys-open-check` has the editor open a temporary copy and answers whether it loads — hand-built objects and cross-project copies are caught only here.
+- Editor location: these tools need a local LeadSys Studio; the path and profile come from tool arguments, `LEADSYS_STUDIO_EXE` / `LEADSYS_PROFILE`, or the install's `CODESYS\Common` directory. When it cannot be found the tool says what is missing instead of guessing.
+- Only the editor can tell whether it opens: a decoder that accepts the file is not proof the IDE loads it; a human must open it. After the IDE saves the project, decode it again before trusting any earlier result.
+
 ## Known limits
+
+- Editing projects: `.project` (CoDeSys V3.5 family, including LeadSysStudio-saved projects) only; Delta `.dvp` and Siemens `.smart` have different structures and are out of scope. Changing `A` values, `cfg` entries other than the record count, and `type` is unverified; never delete string-table entries (indices shift and every object breaks); leave the user/password hashes in the project root object alone.
 
 - HMI projects: `.hmismart` is a SQL Server database file; the screen / object / text attribution chain comes from joining its tables. Without a local LocalDB, decoding falls back to a binary scan that yields only object names and unattributed texts. Sibling `{{GUID}}.data` (ES2RT stream) still adds tag names, control names and binding candidates. Without tags, a FStudio project keeps control addresses only in the action table of `Bin\fshmi.bin`. MCGS decoding needs a sample to verify against.
 - Weintek EasyBuilder Pro: the `.emtp` body is compressed and encrypted, so only the compiled `.exob` of the same project can be read; the tables reflect the project **at compile time** (recompile first if the project changed). The compiled output carries only the source language, no translations. Screen membership is inferred from object-stream segments; x/y/w/h in the tables are text-box metrics, not screen coordinates.
@@ -165,7 +185,7 @@ The smart `记录.json` is the input of the analysis tools (address usage, varia
 
 ```sh
 npm run check                 # syntax check
-npm run smoke                 # load the plugin and verify registrations (25 tools / 21 commands)
+npm run smoke                 # load the plugin and verify registrations (29 tools / 22 commands)
 npm run smoke -- <project>    # additionally decode one real project end-to-end
 npm run build:client          # rebundle the sidebar UI after editing view/entry.jsx
 npm run check:client          # verify view/client.js matches its source
@@ -186,6 +206,10 @@ assets/plc-decode-workflow.md decoding ground rules (skill body)
 assets/delta-dvp-workflow.md Delta DVP reading and programming aid (skill body)
 assets/smart-net-trace.mjs   network trace script (used by smart-net-trace)
 assets/codesys-tools/        CoDeSys / DVP decoding Python scripts (standard library only)
+assets/codesys-tools/check_project.py  static semantic check after decoding (used by `/codesys-check`)
+assets/codesys-tools/check_edit.py     post-edit check (records / object pairs / task calls / persistent vars / address overlaps)
+assets/codesys-tools/quick_edit.py     reference implementation for `.project` edits (parse / rebuild / strip-blank example)
+assets/codesys-edit-workflow.md  editing spec (skill body)
 assets/hmismart-db.mjs      .hmismart database direct read (attach LocalDB, screens/objects/texts/tags)
 assets/hmismart-db.ps1      PowerShell half of the above (copy + attach + dump TSVs)
 assets/hmismart-decode.mjs  .hmismart binary-scan fallback (structure tables + .data names/bindings)
