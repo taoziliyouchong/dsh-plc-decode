@@ -102,6 +102,10 @@ const TIMEOUT_MS = 300_000
 const ASSETS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'assets')
 /** CoDeSys/DVP 解码用 Python 脚本：插件自带，只依赖标准库，不引用外部工程目录。 */
 const CODESYS_TOOLS_DIR = join(ASSETS_DIR, 'codesys-tools')
+/** 触摸屏 .dpa 修改侧脚本目录。 */
+const HMI_TOOLS_DIR = join(ASSETS_DIR, 'diascreen-tools')
+/** 台达 .dvp 修改侧脚本目录。 */
+const DVP_TOOLS_DIR = join(ASSETS_DIR, 'dvp-tools')
 
 // ───────────────────────── 通用工具 ─────────────────────────
 
@@ -173,8 +177,8 @@ async function shellResult(ctx, spec) {
 }
 
 /** 通过 ctx.shell 前台运行一个 Python 脚本（继承会话沙箱策略 + WinError 5 重试一次）。 */
-async function runPy(ctx, script, args, workdir, signal, exec) {
-  const cmd = `$env:PYTHONIOENCODING='utf-8'; & ${PY} ${psq(join(CODESYS_TOOLS_DIR, script))} ${args.map(psq).join(' ')}`
+async function runPy(ctx, script, args, workdir, signal, exec, toolDir = CODESYS_TOOLS_DIR) {
+  const cmd = `$env:PYTHONIOENCODING='utf-8'; & ${PY} ${psq(join(toolDir, script))} ${args.map(psq).join(' ')}`
   const policy = ctx.sandboxPolicy && exec && exec.agent
     ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
     : undefined
@@ -2828,8 +2832,18 @@ const SKILLS = [
   },
   {
     name: 'codesys-edit-workflow',
-    description: '直接改 CoDeSys .project 的方法：容器与记录容器结构（9 字节小端整数、字符串表索引、cfg 末项是记录数、末条记录不带终止符）、先能逐字节重建才允许改的两条判据、现成解析与重建实现、用编辑器脚本引擎整段写正文、改后容器体检与软件打开验证、已知边界。要动工程文件内容（删空行、删声明、改文本、调记录、加对象）时加载。',
+    description: '直接改 CoDeSys/LeadSysStudio .project 的方法：容器与记录容器结构（A 是 9 字节小端整数、B 是字符串表索引、cfg 末项是记录数、section 之后的 tail 要留住）、先能逐字节重建才允许改的两条判据、现成 parse/build 实现与复验方式、已知边界。要动工程文件内容（删空行、删声明、改文本、调记录、加对象）时加载。',
     file: 'codesys-edit-workflow.md',
+  },
+  {
+    name: 'dpa-edit-workflow',
+    description: '台达 DIAScreen .dpa 直接改二进制控件变量地址的规则：容器与正文结构、可改字段边界、长度与gzip重编码、改后结构与改动范围检查。要改 dpa 控件地址或核对写回结果时加载。',
+    file: 'dpa-edit-workflow.md',
+  },
+  {
+    name: 'delta-dvp-edit-workflow',
+    description: '台达 WPLSoft .dvp 直接改文件的规则：格子图列/5字节格、头部已用格子字节数、行表列号与步号、GBK设备批注、能改的等长换址与不能凭读侧渲染乱改的比较/分支收尾编码；改完静态复核并由人用 WPLSoft 实开编译。要改 .dvp 内容或核对写回时加载。',
+    file: 'delta-dvp-edit-workflow.md',
   },
 ]
 
@@ -3519,76 +3533,6 @@ system.exit(0)
 `
 
 
-const SET_TEXT_SCRIPT = (projPath, pouName, actionName, bodyFile, declFile, logFile) => String.raw`# -*- coding: utf-8 -*-
-import io
-PROJ = r'''${projPath}'''
-POU = u'''${pouName}'''
-ACTION = u'''${actionName}'''
-BODY_FILE = r'''${bodyFile}'''
-DECL_FILE = r'''${declFile}'''
-LOG = r'''${logFile}'''
-
-
-def log(m):
-    try:
-        f = io.open(LOG, 'a', encoding='utf-8')
-        f.write(m + u'\n')
-        f.close()
-    except Exception:
-        pass
-
-
-def last(x):
-    try:
-        if isinstance(x, list):
-            return x[-1]
-    except Exception:
-        pass
-    try:
-        if type(x).__name__.startswith('List'):
-            return list(x)[-1]
-    except Exception:
-        pass
-    return x
-
-
-f = io.open(LOG, 'w', encoding='utf-8')
-f.write(u'START\n')
-f.close()
-try:
-    body = io.open(BODY_FILE, 'r', encoding='utf-8').read()
-    decl = u''
-    if DECL_FILE:
-        decl = io.open(DECL_FILE, 'r', encoding='utf-8').read()
-    proj = projects.open(PROJ)
-    app = proj.active_application
-    pou = last(app.find(POU, True))
-    log(u'pou=%s' % pou.guid)
-    target = pou
-    if ACTION:
-        target = last(pou.find(ACTION))
-        log(u'action=%s' % target.guid)
-    if decl:
-        d = target.textual_declaration
-        t = d.text
-        d.remove(0, len(t))
-        d.insert(0, decl)
-        log(u'decl %d -> %d' % (len(t), d.length))
-    impl = target.textual_implementation
-    t2 = impl.text
-    impl.remove(0, len(t2))
-    impl.insert(0, body)
-    log(u'impl %d -> %d' % (len(t2), impl.length))
-    proj.save()
-    log(u'SAVED')
-    proj.close()
-    log(u'CLOSED')
-except BaseException, e:
-    log(u'ERROR :: %s' % e)
-system.exit(0)
-`
-
-
 const LIBS_SCRIPT = (projPath) => String.raw`# -*- coding: utf-8 -*-
 import io
 PROJ = r'''${projPath}'''
@@ -3602,6 +3546,80 @@ except BaseException:
 system.exit(0)
 `
 
+
+  // ── 工具：台达 DIAScreen .dpa 控件变量地址直改（纯二进制，不启动任何软件）──
+  ctx.tools.register({
+    name: 'dpa-edit',
+    description: '直接改台达 DIAScreen .dpa 的控件变量地址字段（ReadVar／WriteVar 及带数字后缀的同族字段），不启动 DIAScreen 或任何无头进程。action=list 只读列画面、元件与现有地址字段；action=set 按 changes 定位画面序号或画面名加元件序号（从1起），只改元件已有的地址字段为指定地址或清空为 None，保留原连接前缀与其它字节，写出新文件且输出不能等于原件，自动校验容器、长度、gzip 与改动范围；action=check 对照原件复核结构及变动字段。只改地址，不改宏、增删控件或改内嵌块。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'set', 'check'], description: 'list 只读列表；set 写新文件；check 只读校验' },
+        file: { type: 'string', description: '工程 .dpa 路径（set 时是原件，check 时是改后文件）' },
+        output: { type: 'string', description: 'set 必填：写出路径，必须不等于原件；原始工程保留不动' },
+        changes: {
+          type: 'array',
+          description: 'set 必填：修改计划；每项 {screen:画面序号或画面名, element:元件序号从1起, fields:{WriteVar:"%<地址>"}}；值可写短地址保留原前缀，或完整连接地址；null 或空串表示清空为 None',
+          items: {
+            type: 'object',
+            properties: {
+              screen: { anyOf: [{ type: 'integer' }, { type: 'string' }] },
+              element: { type: 'integer' },
+              fields: { type: 'object', additionalProperties: true },
+            },
+            required: ['screen', 'element', 'fields'],
+            additionalProperties: false,
+          },
+        },
+        orig: { type: 'string', description: 'check 必填：改前原件路径' },
+      },
+      required: ['action', 'file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const sig = exec && exec.signal ? exec.signal : undefined
+      try {
+        const abs = resolve(args.file)
+        if (!existsSync(abs) || !/\.dpa$/i.test(abs)) throw new Error(`不是可读的 .dpa 文件: ${args.file}`)
+        if (args.action === 'list') {
+          const r = await runPy(ctx, 'dpa_tools.py', ['list', abs], dirname(abs), sig, undefined, HMI_TOOLS_DIR)
+          return { ok: r.ok, text: r.text }
+        }
+        if (args.action === 'check') {
+          if (!args.orig) throw new Error('check 需要 orig：改前原件路径')
+          const orig = resolve(args.orig)
+          if (!existsSync(orig)) throw new Error(`原件不存在: ${args.orig}`)
+          const r = await runPy(ctx, 'dpa_tools.py', ['check', abs, '--orig', orig], dirname(abs), sig, undefined, HMI_TOOLS_DIR)
+          return { ok: r.ok, text: r.text }
+        }
+        if (args.action !== 'set') throw new Error('action 只能是 list／set／check')
+        if (!args.output) throw new Error('set 需要 output：新文件路径，原件保留不动')
+        const out = resolve(args.output)
+        if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于原件；工具只写新文件')
+        if (!Array.isArray(args.changes) || args.changes.length === 0) throw new Error('set 需要非空 changes 数组')
+        const tmp = mkdtempSync(join(tmpdir(), 'dsh-dpa-edit-'))
+        try {
+          const plan = join(tmp, 'plan.json')
+          writeFileSync(plan, JSON.stringify(args.changes), 'utf8')
+          const r = await runPy(ctx, 'dpa_tools.py', ['set', abs, out, '--plan', plan], dirname(abs), sig, undefined, HMI_TOOLS_DIR)
+          return { ok: r.ok, text: r.text + (r.ok ? '\n只改控件地址字段；未改宏、未增删控件。' : '') }
+        } finally {
+          try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录不影响结果 */ }
+        }
+      } catch (error) {
+        return { ok: false, text: (error instanceof Error ? error.message : String(error)) }
+      }
+    },
+  })
 
   // ── 工具：改后容器体检（就地改工程必跑）──
   ctx.tools.register({
@@ -3643,89 +3661,10 @@ system.exit(0)
     },
   })
 
-  // ── 工具：整段写 POU / action 正文（脚本引擎字符偏移）──
-  ctx.tools.register({
-    name: 'codesys-set-text',
-    description: '把一段 ST 正文整体写进 .project 的 POU（或它的 action）：走 LeadSys 脚本引擎的 text_document 字符偏移接口（remove(0,len) 清空 + insert(0,text) 写入），由 IDE 自己序列化保存。手写 zip 或 import_xml 改同名 POU 都会被 IDE 断言/静默忽略，这条是唯一稳妥的改文本方式。改完用 codesys-edit-check 复核容器、再解码核对内容。',
-    parameters: {
-      type: 'object',
-      properties: {
-        file: { type: 'string', description: '工程 .project 路径' },
-        pou: { type: 'string', description: 'POU 名（如 P30_锁机）' },
-        text: { type: 'string', description: '要写入的实现正文（整段，覆盖原内容）' },
-        action: { type: 'string', description: '可选：写进该 POU 下的 action（如 A_01_锁机）' },
-        decl: { type: 'string', description: '可选：同时整体替换声明段（含 PROGRAM … END_VAR），action 不支持' },
-        exe: { type: 'string', description: '可选：LeadSys Studio 可执行文件路径' },
-        profile: { type: 'string', description: '可选：编辑器 profile 名' },
-      },
-      required: ['file', 'pou', 'text'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: {
-        type: 'object',
-        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
-        required: ['ok', 'text'],
-        additionalProperties: false,
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
-    },
-    async execute(args, exec) {
-      const { abs, dir, kind } = requireProject(args.file, '用法: codesys-set-text{file,pou,text} [action] [decl]')
-      if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
-      const exe = findEditor(args.exe)
-      if (!exe) return { ok: false, text: '没找到 LeadSys Studio：传 exe 参数或设 LEADSYS_STUDIO_EXE。' }
-      const profile = findProfile(exe, args.profile)
-      if (!profile) return { ok: false, text: '没认出编辑器 profile：传 profile 参数或设 LEADSYS_PROFILE。' }
-      const tmp = mkdtempSync(join(tmpdir(), 'dsh-set-text-'))
-      try {
-        const bodyFile = join(tmp, 'body.txt')
-        writeFileSync(bodyFile, args.text, 'utf8')
-        const declFile = args.decl ? join(tmp, 'decl.txt') : ''
-        if (declFile) writeFileSync(declFile, args.decl, 'utf8')
-        const logFile = join(tmp, 'log.txt')
-        const scriptFile = join(tmp, 'set_text.py')
-        writeFileSync(scriptFile, SET_TEXT_SCRIPT(abs, args.pou, args.action || '', bodyFile, declFile, logFile), 'utf8')
-        const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
-        const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
-        const spec = ctx.shell.resolve({
-          command: cmd,
-          workdir: dirname(exe),
-          timeoutMs: 240000,
-          ...(policy ? { sandboxPolicy: policy } : {}),
-          ...(exec && exec.signal ? { signal: exec.signal } : {}),
-        })
-        await shellResult(ctx, spec)
-        let log = ''
-        try {
-          log = readFileSync(logFile, 'utf8')
-        } catch {
-          log = '(脚本没有写日志)'
-        }
-        const saved = /SAVED/.test(log)
-        const err = /ERROR :: (.*)/.exec(log)
-        const lines = log.trim().split(/\r?\n/).filter(l => /^(pou|action|decl|impl|SAVED|CLOSED|ERROR)/.test(l))
-        const head = saved ? '✅ 已写入并保存' : '❌ 写入未完成'
-        return {
-          ok: saved,
-          text: `${head}：${args.pou}${args.action ? ' / ' + args.action : ''}\n${lines.join('\n')}\n${err ? '\n失败原因：' + err[1] : ''}\n\n改完用 codesys-edit-check 复核容器，或重新解码核对正文。`,
-        }
-      } catch (error) {
-        return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
-      } finally {
-        try {
-          rmSync(tmp, { recursive: true, force: true })
-        } catch {
-          /* 临时目录删不掉不影响结论 */
-        }
-      }
-    },
-  })
-
   // ── 工具：库管理器缺库检查（跑 IDE，解析「不能打开库」）──
   ctx.tools.register({
     name: 'codesys-libs',
-    description: '查工程引用的库在本机能不能加载：用 LeadSys 无界面打开一次工程，抓编辑器报的「不能打开库 #名称（原因）」并列表。IDE 里编译前先知道缺哪些库，比等一堆未定义符号再找原因快。只读，不改工程。',
+    description: '只读检查工程引用的库能否加载：把工程复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本，抓「不能打开库 #名称（原因）」列表。原工程不交给无头进程，脚本不含保存或写入；此工具只用于读取诊断。',
     parameters: {
       type: 'object',
       properties: {
@@ -3755,8 +3694,10 @@ system.exit(0)
       if (!profile) return { ok: false, text: '没认出编辑器 profile：传 profile 参数或设 LEADSYS_PROFILE。' }
       const tmp = mkdtempSync(join(tmpdir(), 'dsh-libs-'))
       try {
+        const probe = join(tmp, 'probe.project')
+        cpSync(abs, probe)
         const scriptFile = join(tmp, 'libs.py')
-        writeFileSync(scriptFile, LIBS_SCRIPT(abs), 'utf8')
+        writeFileSync(scriptFile, LIBS_SCRIPT(probe), 'utf8')
         const timeout = Math.max(30, Math.min(600, Number(args.timeoutSeconds) || 180)) * 1000
         const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
         const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
@@ -3798,7 +3739,7 @@ system.exit(0)
   // ── 工具：用软件自己验证能不能打开 ──
   ctx.tools.register({
     name: 'codesys-open-check',
-    description: '用 LeadSys Studio 自己无界面打开一个 .project，验证它真的能被软件加载（改完必跑）：返回「能打开」或软件给出的原始错误（例如「找不到序列化器」）。手工拼、跨工程搬来的对象文件会让整个工程打不开，静态检查看不出的问题只有这一步能兜住。编辑器路径与 profile 取参数、环境变量 LEADSYS_STUDIO_EXE／LEADSYS_PROFILE，或自动在安装目录找。打开的是临时副本，不动原路径上的工程。',
+    description: '只读打开验证：复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本，返回「能打开」或软件原始错误。脚本不含保存或写入，原路径工程不交给无头进程；此工具只用于读取诊断，修改工程走二进制直改或可见界面。',
     parameters: {
       type: 'object',
       properties: {
@@ -3879,6 +3820,107 @@ system.exit(0)
         } catch {
           /* 临时目录删不掉不影响结论 */
         }
+      }
+    },
+  })
+
+  // ── 台达 WPLSoft .dvp：受控直改（只写新文件；静态检查不代替软件实开编译）──
+  const runDvpEdit = async (args, exec) => {
+    const sig = exec && exec.signal ? exec.signal : undefined
+    const abs = resolve(args.file)
+    if (!existsSync(abs) || !/\.dvp$/i.test(abs)) throw new Error(`不是可读的 .dvp 文件: ${args.file}`)
+    const action = args.action
+    if (action === 'list') {
+      const r = await runPy(ctx, 'dvp_edit.py', ['info', abs], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+      return { ok: r.ok, text: r.text + (r.ok ? '\n只读结构信息；WPLSoft 能否打开/编译不由本工具判定。' : '') }
+    }
+    if (action === 'check') {
+      if (!args.baseline) throw new Error('check 需要 baseline：改动前的基线 .dvp 路径')
+      const base = resolve(args.baseline)
+      if (!existsSync(base) || !/\.dvp$/i.test(base)) throw new Error(`基线不存在或不是 .dvp: ${args.baseline}`)
+      const r = await runPy(ctx, 'dvp_edit.py', ['check', abs, '--baseline', base], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+      return { ok: r.ok, text: r.text }
+    }
+    if (action !== 'set-comment' && action !== 'patch-records') throw new Error('action 只能是 list／set-comment／patch-records／check')
+    if (!args.output) throw new Error(`${action} 需要 output：新文件路径，原件保留不动`)
+    const out = resolve(args.output)
+    if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
+    const tmp = mkdtempSync(join(tmpdir(), 'dsh-dvp-edit-'))
+    try {
+      if (action === 'set-comment') {
+        if (!args.updates || typeof args.updates !== 'object' || Array.isArray(args.updates) || Object.keys(args.updates).length === 0) {
+          throw new Error('set-comment 需要非空 updates：{地址: 批注}')
+        }
+        const f = join(tmp, 'updates.json')
+        writeFileSync(f, JSON.stringify(args.updates), 'utf8')
+        const r = await runPy(ctx, 'dvp_edit.py', ['comments', abs, '--updates-json', f, '--output', out], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+        return { ok: r.ok, text: r.text + (r.ok ? '\n只改 Device Comment 文本；程序区、头部、尾结构不改。软件实开前请保留无批注原件。' : '') }
+      }
+      if (!Array.isArray(args.changes) || args.changes.length === 0) throw new Error('patch-records 需要非空 changes 数组')
+      const f = join(tmp, 'changes.json')
+      writeFileSync(f, JSON.stringify(args.changes), 'utf8')
+      const r = await runPy(ctx, 'dvp_edit.py', ['patch', abs, '--changes-json', f, '--output', out], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+      return { ok: r.ok, text: r.text + (r.ok ? '\n仅精确等长记录替换；改后是否保持逻辑/可编译需 WPLSoft 实开确认。' : '') }
+    } finally {
+      try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
+    }
+  }
+
+  ctx.tools.register({
+    name: 'dvp-edit',
+    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；check 对照基线做静态结构检查与差异汇总。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行，实开由人确认。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'set-comment', 'patch-records', 'check'], description: '操作类型' },
+        file: { type: 'string', description: '目标 .dvp 路径（write 动作时为原件/只读输入）' },
+        output: { type: 'string', description: 'set-comment／patch-records 必填：输出的新 .dvp，必须不等于 file' },
+        updates: { type: 'object', additionalProperties: { type: 'string' }, description: 'set-comment：{地址: 批注文本}，如 {"D100":"延时设定"}；文本单行且 GBK 可编码，空串删除已有地址批注' },
+        changes: {
+          type: 'array',
+          description: 'patch-records：等长 5 字节记录替换列表；from/to 为10位hex，expect 为调用方核对后的精确命中数',
+          items: {
+            type: 'object',
+            properties: { from: { type: 'string' }, to: { type: 'string' }, expect: { type: 'integer', minimum: 1 } },
+            required: ['from', 'to', 'expect'],
+            additionalProperties: false,
+          },
+        },
+        baseline: { type: 'string', description: 'check 必填：改动前基线 .dvp 路径（只读）' },
+      },
+      required: ['action', 'file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      try {
+        return await runDvpEdit(args, exec)
+      } catch (error) {
+        return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
+      }
+    },
+  })
+
+  ctx.commands.register({
+    name: 'dvp-edit-check',
+    description: '台达 .dvp 改后静态复核：对照基线检查头部已用格子字节数、行表不变量、Device Comment文本并汇总差异。用法 /dvp-edit-check <改后.dvp> <基线.dvp>；不代替 WPLSoft 实开编译',
+    input: { hint: '<改后.dvp> <基线.dvp>' },
+    handler: async ({ rawInput, signal }) => {
+      const parts = splitArgs(rawInput)
+      try {
+        if (parts.length < 2) throw new Error('用法: /dvp-edit-check <改后.dvp> <基线.dvp>')
+        const r = await runDvpEdit({ action: 'check', file: parts[0], baseline: parts[1] }, { signal })
+        return { kind: r.ok ? 'success' : 'error', text: r.text }
+      } catch (error) {
+        return { kind: 'error', text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
       }
     },
   })
@@ -4066,7 +4108,7 @@ system.exit(0)
 
   ctx.commands.register({
     name: 'codesys-verify',
-    description: '改后体检一个 .project 工程：记录容器结构、对象成对、任务调用项、持久变量三处一致、空 VAR 段、地址位级交叉、标识符一致性；给第二个参数（原件）时再比对变量集合与原件指纹',
+    description: '静态体检一个 .project 工程：记录容器结构、对象成对、任务调用项、持久变量三处一致、空 VAR 段、新增对象写法；给第二个参数（原件）时再比对变量集合与新增对象是否由软件自己写出（.dvp 暂不支持校验）',
     input: { hint: '<改后.project 路径> [原件.project 路径]' },
     handler: async ({ rawInput, signal }) => {
       const parts = splitArgs(rawInput)

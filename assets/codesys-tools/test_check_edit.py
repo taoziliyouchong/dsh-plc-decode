@@ -1,0 +1,181 @@
+# -*- coding: utf-8 -*-
+"""addrspan 位宽规则回归测试：改类型表或跨度公式前先跑本文件。"""
+import unittest
+import check_edit as cp
+
+
+class TestTypeWidths(unittest.TestCase):
+    def test_elementary(self):
+        expected = {
+            'BOOL': 1, 'BIT': 1,
+            'BYTE': 8, 'SINT': 8, 'USINT': 8,
+            'WORD': 16, 'INT': 16, 'UINT': 16,
+            'DWORD': 32, 'DINT': 32, 'UDINT': 32, 'REAL': 32,
+            'LWORD': 64, 'LINT': 64, 'ULINT': 64, 'LREAL': 64,
+            'TIME': 32, 'TOD': 32, 'TIME_OF_DAY': 32, 'DATE': 32, 'DT': 32, 'DATE_AND_TIME': 32,
+            'LTIME': 64, 'LTOD': 64, 'LDATE': 64, 'LDT': 64,
+        }
+        for typ, bits in expected.items():
+            self.assertEqual(cp.type_width_bits(typ), bits, typ)
+
+    def test_strings(self):
+        self.assertEqual(cp.type_width_bits('STRING'), 81 * 8)
+        self.assertEqual(cp.type_width_bits('STRING[10]'), 11 * 8)
+        self.assertEqual(cp.type_width_bits('STRING(10)'), 11 * 8)
+        self.assertEqual(cp.type_width_bits('WSTRING'), 81 * 16)
+        self.assertEqual(cp.type_width_bits('WSTRING[5]'), 6 * 16)
+
+    def test_arrays(self):
+        self.assertEqual(cp.type_width_bits('ARRAY[1..4] OF DINT'), 128)
+        self.assertEqual(cp.type_width_bits('ARRAY[0..2, 1..3] OF WORD'), 9 * 16)
+        self.assertEqual(cp.type_width_bits('ARRAY[0..1] OF ARRAY[0..3] OF REAL'), 8 * 32)
+        self.assertEqual(cp.type_layout_bits('ARRAY[1..AxisNum] OF BOOL', {'AXISNUM': 3}), (1, 3))
+        self.assertEqual(cp.type_layout_bits('ARRAY[0..MaxIndex] OF INT', {'MAXINDEX': 4}), (16, 5))
+        with self.assertRaises(ValueError):
+            cp.type_width_bits('ARRAY[1..N] OF INT')
+
+    def test_unknown_type_fails_loudly(self):
+        with self.assertRaises(ValueError):
+            cp.type_width_bits('MY_STRUCT')
+        with self.assertRaises(ValueError):
+            cp.type_width_bits('POINTER TO INT')
+
+    def test_constants(self):
+        texts = {
+            'GVL': ['VAR_GLOBAL CONSTANT', '\tAxisNum : UINT := 3;', '\tMaxIndex : INT := AxisNum * 2;', 'END_VAR'],
+        }
+        got = cp.collect_int_constants(texts)
+        self.assertEqual(got['AXISNUM'], 3)
+        self.assertEqual(got['MAXINDEX'], 6)
+
+
+class TestAddressSpan(unittest.TestCase):
+    def test_mw_dint_takes_two_words(self):
+        sp1 = cp.address_span('MW', 430, None, 'DINT')
+        sp2 = cp.address_span('MW', 432, None, 'DINT')
+        self.assertEqual(sp1, ('M', 430 * 16, 32))
+        self.assertEqual(sp2, ('M', 432 * 16, 32))
+        # 430 覆盖字 430~431，432 从字 432 开始，紧邻不重叠
+        self.assertLessEqual(sp1[1] + sp1[2], sp2[1])
+        # 若下一个误放 431 则必然重叠
+        bad = cp.address_span('MW', 431, None, 'DINT')
+        self.assertLess(bad[1], sp1[1] + sp1[2])
+
+    def test_uint_is_one_word_and_adjacent_words_do_not_overlap(self):
+        a = cp.address_span('MW', 500, None, 'UINT')
+        b = cp.address_span('MW', 501, None, 'UINT')
+        self.assertEqual(a, ('M', 500 * 16, 16))
+        self.assertEqual(b, ('M', 501 * 16, 16))
+        self.assertEqual(a[1] + a[2], b[1])
+        self.assertFalse(a[1] < b[1] + b[2] and b[1] < a[1] + a[2])
+
+    def test_udint_real_lreal_and_arrays(self):
+        self.assertEqual(cp.address_span('MW', 420, None, 'UDINT'), ('M', 420 * 16, 32))
+        self.assertEqual(cp.address_span('MW', 0, None, 'REAL'), ('M', 0, 32))
+        self.assertEqual(cp.address_span('MW', 0, None, 'LREAL'), ('M', 0, 64))
+        self.assertEqual(cp.address_span('MD', 0, None, 'LREAL'), ('M', 0, 64))
+        self.assertEqual(cp.address_span('MW', 0, None, 'ARRAY[1..3] OF DINT'), ('M', 0, 3 * 32))
+        self.assertEqual(cp.address_span('MB', 0, None, 'ARRAY[1..3] OF BOOL'), ('M', 0, 3 * 8))
+        self.assertEqual(cp.address_span('MX', 0, 0, 'ARRAY[0..3] OF BOOL'), ('M', 0, 4))
+
+    def test_mx_bytes_and_spaces(self):
+        self.assertEqual(cp.address_span('MX', 0, 0, 'BOOL'), ('M', 0, 1))
+        self.assertEqual(cp.address_span('MX', 1, 2, 'BOOL'), ('M', 10, 1))
+        self.assertEqual(cp.address_span('MX', 250, 1, 'BOOL'), ('M', 2001, 1))
+        self.assertEqual(cp.address_span('MX', 1800, 5, 'BOOL'), ('M', 14405, 1))
+        # M/I/Q 是彼此独立的地址空间
+        self.assertEqual(cp.address_span('QW', 0, None, 'WORD'), ('Q', 0, 16))
+        self.assertEqual(cp.address_span('IX', 0, 1, 'BOOL'), ('I', 1, 1))
+        with self.assertRaises(ValueError):
+            cp.address_span('ZZ', 0, None, 'WORD')
+
+
+class TestGenericChecks(unittest.TestCase):
+    """通用性回归：变量不带工程前缀也必须能查，持久声明存在时不能静默跳过。"""
+
+    @staticmethod
+    def fake_ctx(lines, blobs=None):
+        from types import SimpleNamespace
+        raw = [s.encode('utf-8') for s in lines]
+        recs = [(0, i, True) for i in range(len(raw))]
+        parsed = (0x47, [{'cfg': [len(recs)], 'recs': recs}], b'')
+        return SimpleNamespace(strings=raw, objs=[('demo.object', b'x', parsed)], blobs=blobs or {})
+
+    def test_undefined_lhs_without_project_prefix_is_reported(self):
+        lines = ['PROGRAM Demo', 'VAR', '\tcount : INT;', '\tdeclOnly : INT;', 'END_VAR',
+                 'count := 1;', 'GhostTarget := 2;']
+        fails, notes = [], []
+        cp.check_ident_refs(self.fake_ctx(lines), fails, notes)
+        self.assertTrue(any('ghosttarget' in f.lower() for f in fails), fails)
+        self.assertTrue(any('declonly' in n.lower() for n in notes), notes)
+
+    def test_persistent_decl_without_registration_is_not_skipped(self):
+        lines = ['{attribute \'qualified_only\'}', 'VAR_GLOBAL PERSISTENT RETAIN',
+                 '\tkeptValue : UINT;', 'END_VAR']
+        fails, notes = [], []
+        cp.check_persistent(self.fake_ctx(lines), fails, notes)
+        self.assertTrue(any('keptvalue' in f.lower() for f in fails), fails)
+        self.assertFalse(any('没有持久声明' in n for n in notes), notes)
+
+    def test_auxiliary_cache_reorder_is_note_not_failure(self):
+        import os, tempfile, zipfile
+        from types import SimpleNamespace
+        def make(path, names):
+            with zipfile.ZipFile(path, 'w') as z:
+                for n in names:
+                    z.writestr(n, b'x')
+        with tempfile.TemporaryDirectory() as td:
+            base = os.path.join(td, 'base.project')
+            cur = os.path.join(td, 'cur.project')
+            common = ['__shared_data_storage_string_table__.auxiliary', '02.object', '02.meta', 'persistentvarlists.auxiliary']
+            make(base, common + ['a.profile.auxiliary', 'b.precompileinfo.auxiliary'])
+            make(cur, common + ['b.precompileinfo.auxiliary', 'a.profile.auxiliary'])
+            blobs = {n: b'x' for n in common + ['a.profile.auxiliary', 'b.precompileinfo.auxiliary']}
+            fails, notes = [], []
+            cp.check_zip_format(SimpleNamespace(path=cur, baseline=base, blobs=blobs), fails, notes)
+            self.assertFalse(fails, fails)
+            self.assertTrue(any('辅助缓存条目顺序' in n for n in notes), notes)
+
+    def test_object_order_change_still_fails(self):
+        import os, tempfile, zipfile
+        from types import SimpleNamespace
+        def make(path, names):
+            with zipfile.ZipFile(path, 'w') as z:
+                for n in names:
+                    z.writestr(n, b'x')
+        with tempfile.TemporaryDirectory() as td:
+            base = os.path.join(td, 'base.project')
+            cur = os.path.join(td, 'cur.project')
+            names = ['__shared_data_storage_string_table__.auxiliary', 'persistentvarlists.auxiliary', '01.meta', '01.object', '02.object']
+            make(base, names)
+            make(cur, ['__shared_data_storage_string_table__.auxiliary', 'persistentvarlists.auxiliary', '02.object', '01.meta', '01.object'])
+            blobs = {n: b'x' for n in names}
+            fails, notes = [], []
+            cp.check_zip_format(SimpleNamespace(path=cur, baseline=base, blobs=blobs), fails, notes)
+            self.assertTrue(any('对象条目' in f for f in fails), fails)
+
+    def test_fast_counter_equality_is_reported(self):
+        lines = ['PROGRAM Demo', 'IF EncoderPosition = 123 THEN', '\tLatched := TRUE;', 'END_IF']
+        fails, notes = [], []
+        cp.check_fast_compare(self.fake_ctx(lines), fails, notes)
+        self.assertTrue(any('相等比较' in f for f in fails), fails)
+
+    def test_fast_counter_window_and_change_detection_are_not_reported(self):
+        lines = ['PROGRAM Demo', 'IF Counter.diValue >= 120 AND Counter.diValue < 127 THEN',
+                 '\tArrived := TRUE;', 'END_IF', 'IF Counter.diValue <> LastSample THEN',
+                 '\tLastSample := Counter.diValue;', 'END_IF']
+        fails, notes = [], []
+        cp.check_fast_compare(self.fake_ctx(lines), fails, notes)
+        self.assertFalse(fails, fails)
+        self.assertTrue(any('命中 0 处' in n for n in notes), notes)
+
+    def test_output_named_position_set_from_stable_step_equality_is_not_reported(self):
+        lines = ['PROGRAM Demo', 'IF Mode THEN', "\taxis.ib_PositionEnable := Step = 70;", 'END_IF']
+        fails, notes = [], []
+        cp.check_fast_compare(self.fake_ctx(lines), fails, notes)
+        # axis.ib_PositionEnable 含位置语义，但比较两侧只有稳定步序号与常数，不应误报
+        self.assertFalse(fails, fails)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -123,14 +123,19 @@ def build_container(t, sections, tail=b""):
 
 
 def load_strings(data):
+    """共享字符串表：count varint + 每条 (tag varint, len varint, bytes)。截断或尾随字节直接报错。"""
     i = 0
     count, i = read_varint(data, i)
     out = []
     for _ in range(count):
         _, i = read_varint(data, i)
         slen, i = read_varint(data, i)
+        if i + slen > len(data):
+            raise ValueError("共享字符串表截断：第 %d 条声明 %d 字节，只剩 %d 字节" % (len(out), slen, len(data) - i))
         out.append(data[i:i + slen])
         i += slen
+    if i != len(data):
+        raise ValueError("共享字符串表末尾多出 %d 字节" % (len(data) - i))
     return out
 
 

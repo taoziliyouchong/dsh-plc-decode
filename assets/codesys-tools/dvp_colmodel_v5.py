@@ -135,6 +135,14 @@ def parse_col(cells, head=None, pending=None):
             while i < n:
                 cc = decode_cell(cells[i])
                 if cc["kind"] == "LINK":
+                    # 32位比较的K常数：低16位在前一个操作数，高16位在紧随的LINK格；
+                    # 与FUNC参数一样拼回完整值，否则K726458会被截成K5562。
+                    if args and args[-1].startswith("K"):
+                        try:
+                            lo = int(args[-1][1:])
+                            args[-1] = "K%d" % (lo | (cc["val"] << 16))
+                        except ValueError:
+                            pass
                     i += 1
                     continue
                 if cc["kind"] == "OPND":
@@ -707,7 +715,7 @@ def render_segment(seg, tail_after, after_out=False):
 
 def parse_rows(data, start):
     found = [m.start() for m in re.finditer(rb"\x12\x05\xe8\x03\x00", data)]
-    # 数据区起点随保存方式整体平移几个字节（实测有工程比 16498 多几字节），
+    # 数据区起点随保存方式整体平移几个字节（实测有工程比 16498 多 4 字节），
     # 按段头自身的对齐关系校准基准：取「相对 start 的余数」里出现最多的那个，
     # 而不是死认 (h - start) % 60 == 0——那样整个工程会被判成 0 段。
     heads = []

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """CoDeSys V3.5 ST 工程改后体检（可扩展）。
 
 每个检查项是一个独立函数，用 @check 注册；新增检查只写函数 + 注册，不动主流程。
@@ -32,6 +32,7 @@ import json
 import hashlib
 import zipfile
 import argparse
+import ast
 
 # 中文 Windows 的控制台默认 GBK，打印 ✅／❌ 会抛 UnicodeEncodeError 把结论吞掉；
 # 统一按 UTF-8 输出，编不出的字符用替代符，退出码仍按检查结果给。
@@ -382,7 +383,8 @@ def check_orphans(ctx, fails, notes):
     """删了一处、另一处还留着时，交叉引用会指向不存在的名字。
 
     ① 任务对象里的挂载程序项按字符串下标解出名字，工程里必须有同名 PROGRAM / FUNCTION_BLOCK / FUNCTION；
-    ② 声明里用到的自定义类型（名字含中文、或以 sT_ ／ FB_ ／ e 开头）必须有对应 TYPE 定义。
+    ② 变量声明里用到的非基本类型若既不是本工程 TYPE／FB，也不在 IEC 基本类型表里，按外部类型列出供核对。
+       不按变量名前缀或语言猜它“应该是自定义类型”，因为库类型天然不在工程源码里。
     """
     defined = set()
     types = set()
@@ -446,12 +448,16 @@ def check_orphans(ctx, fails, notes):
             if not m:
                 continue
             ty = m.group(1)
-            if re.search(r'[\u4e00-\u9fff]', ty) or ty.startswith('sT_') or ty.startswith('FB_'):
+            up = ty.upper()
+            if up in ('IF', 'THEN', 'ELSE', 'ELSIF', 'CASE', 'OF', 'FOR', 'TO', 'BY', 'WHILE', 'DO', 'REPEAT', 'UNTIL',
+                      'RETURN', 'AND', 'OR', 'XOR', 'NOT', 'MOD', 'ARRAY', 'STRUCT', 'POINTER', 'REFERENCE'):
+                continue
+            if up not in ELEMENTARY_TYPE_BITS and up not in ('STRING', 'WSTRING'):
                 used_types.add(ty.lower())
-    missing_types = sorted(t for t in used_types if t not in types and t not in defined)
-    for t in missing_types[:10]:
-        fails.append('声明用的自定义类型没有定义：%s' % t)
-    notes.append('自定义类型：用到 %d 个，缺定义 %d 个' % (len(used_types), len(missing_types)))
+    external_types = sorted(t for t in used_types if t not in types and t not in defined)
+    notes.append('类型引用：非基本类型 %d 个，其中本工程 TYPE／FB／PROGRAM %d 个、外部或库类型 %d 个%s'
+                 % (len(used_types), len(used_types) - len(external_types), len(external_types),
+                    ('（%s）' % '、'.join(external_types[:10])) if external_types else ''))
 
 
 @check('persistent', '持久变量三处一致：声明 / PersistentVars 对象 / persistentvarlists.auxiliary')
@@ -473,12 +479,16 @@ def check_persistent(ctx, fails, notes):
         if m and m.group(1) in ns_known:
             reg_paths.append((m.group(1), m.group(2), group_has_libtype(g)))
 
-    if not reg_paths and not paths:
-        notes.append('持久变量：没有持久声明，跳过三处一致性')
+    if not decl and not paths and not reg_paths:
+        notes.append('持久变量：声明、PersistentVars 对象与注册表都没有条目')
         return
     if fields is None:
-        fails.append('持久变量：有持久声明，但 %s 读不出来' % PS_FILE)
-        return
+        if decl or paths:
+            fails.append('持久变量：有持久声明或登记，但 %s 缺失或读不出来' % PS_FILE)
+            fields = []
+        else:
+            notes.append('持久变量：没有声明或登记，%s 不参与判定' % PS_FILE)
+            return
 
     for ns, nm, is_lib in reg_paths:
         if nm in decl:
@@ -564,32 +574,179 @@ def check_empty_segments(ctx, fails, notes):
         notes.append('空 VAR 段：无')
 
 
-@check('addrspan', '地址位级交叉：带 AT 的变量按位算区间，逐对查重叠（BO/ARRAY 展开）')
-def check_addr_span(ctx, fails, notes):
-    """把每个带 AT 的声明换算成「位起点 + 位宽」，两两比对。
+# 标准 IEC/CODESYS 基本类型位宽；STRING 单独按容量计算（含结束符）。
+ELEMENTARY_TYPE_BITS = {
+    'BOOL': 1, 'BIT': 1,
+    'BYTE': 8, 'SINT': 8, 'USINT': 8,
+    'WORD': 16, 'INT': 16, 'UINT': 16,
+    'DWORD': 32, 'DINT': 32, 'UDINT': 32, 'REAL': 32,
+    'LWORD': 64, 'LINT': 64, 'ULINT': 64, 'LREAL': 64,
+    'TIME': 32, 'TOD': 32, 'TIME_OF_DAY': 32, 'DATE': 32,
+    'DT': 32, 'DATE_AND_TIME': 32,
+    'LTIME': 64, 'LTOD': 64, 'LDATE': 64, 'LDT': 64,
+}
 
-    位宽：MX 1 位、MB 8 位、MW 16 位、MD 32 位；ARRAY 按元素个数乘元素位宽；
-    同一变量声明成 MX 数组按元素个数乘 1。名字互为前缀的（`XXX` 与 `XXX_监视1_1`）
-    是刻意叠加（一个字和它的高低字节视图），单列为提示、不判不过。
+
+def _eval_int_expr(expr, constants):
+    """求值数组边界：整数、整数常量、+ - * / MOD 与括号；不可求值就报错，不猜。"""
+    try:
+        tree = ast.parse(expr.strip(), mode='eval')
+    except SyntaxError:
+        raise ValueError('整数表达式无法解析: %s' % expr)
+
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.Name):
+            key = node.id.upper()
+            if key in constants:
+                return constants[key]
+            raise ValueError('常量不可求值: %s' % node.id)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = ev(node.operand)
+            return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+            a, b = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Add):
+                return a + b
+            if isinstance(node.op, ast.Sub):
+                return a - b
+            if isinstance(node.op, ast.Mult):
+                return a * b
+            if b == 0:
+                raise ValueError('常量表达式除以零')
+            if isinstance(node.op, ast.Div):
+                if a % b:
+                    raise ValueError('常量表达式不是整数')
+                return a // b
+            if isinstance(node.op, ast.FloorDiv):
+                return a // b
+            return a % b
+        raise ValueError('不支持的表达式成分: %s' % type(node).__name__)
+
+    return ev(tree)
+
+
+def collect_int_constants(texts):
+    """收集 VAR_GLOBAL/VAR CONSTANT 里的整型常量，供数组边界求值。"""
+    head_re = re.compile(r'^(VAR|VAR_GLOBAL)\b', re.I)
+    const_decl_re = re.compile(r'^\s*([A-Za-z_]\w*)\s*:\s*[A-Za-z_][\w.]*\s*:=\s*([^;]+);')
+    vals = {}
+    for _ in range(3):
+        changed = False
+        for name, seq in texts.items():
+            in_const = False
+            for raw in seq:
+                code = raw.split('//', 1)[0]
+                st = code.strip()
+                if head_re.match(st):
+                    in_const = 'CONSTANT' in st.upper()
+                    continue
+                if st.upper() == 'END_VAR':
+                    in_const = False
+                    continue
+                if not in_const:
+                    continue
+                m = const_decl_re.match(code)
+                if not m:
+                    continue
+                key = m.group(1).upper()
+                if key in vals:
+                    continue
+                try:
+                    vals[key] = _eval_int_expr(m.group(2), vals)
+                    changed = True
+                except ValueError:
+                    pass
+        if not changed:
+            break
+    return vals
+
+
+def type_layout_bits(typ, constants=None):
+    """返回 (单元素位宽, 数组元素总数)。覆盖基本类型、STRING/WSTRING、多维/嵌套ARRAY。
+
+    基本类型按 IEC/CODESYS 位宽表；STRING[n]/STRING(n) 为 (n+1)*8 位，WSTRING 为
+    (n+1)*16 位，省略长度按默认 80 字符；数组边界可为整数常量表达式。
+    无法确定位宽的用户类型、结构体、指针等抛出 ValueError，由检查项报出，不默认当 1 位。
+    """
+    constants = constants or {}
+    s = typ.split(':=', 1)[0]
+    s = re.sub(r'\(\*.*?\*\)', ' ', s, flags=re.S)
+    s = re.sub(r'//.*', ' ', s)
+    s = re.sub(r'\s+', ' ', s).strip()
+    if not s:
+        raise ValueError('缺少类型')
+    count = 1
+    while re.match(r'^ARRAY\b', s, re.I):
+        m = re.match(r'^ARRAY\s*\[([^\]]+)\]\s*OF\s+(.+)$', s, re.I | re.S)
+        if not m:
+            raise ValueError('ARRAY 声明无法解析')
+        for dim in m.group(1).split(','):
+            mm = re.match(r'^\s*(.+?)\s*\.\.\s*(.+?)\s*$', dim)
+            if not mm:
+                raise ValueError('ARRAY 边界无法解析: %s' % dim.strip())
+            lo = _eval_int_expr(mm.group(1), constants)
+            hi = _eval_int_expr(mm.group(2), constants)
+            if hi < lo:
+                raise ValueError('ARRAY 上界小于下界: %s' % dim.strip())
+            count *= hi - lo + 1
+        s = m.group(2).strip()
+    up = re.sub(r'\s+', '', s).upper()
+    if up in ELEMENTARY_TYPE_BITS:
+        return ELEMENTARY_TYPE_BITS[up], count
+    m = re.match(r'^(W?STRING)(?:\[(\d+)\]|\((\d+)\))?$', up)
+    if m:
+        length = int(m.group(2) or m.group(3) or 80)
+        char_bits = 16 if m.group(1) == 'WSTRING' else 8
+        return (length + 1) * char_bits, count
+    raise ValueError('不支持或无法确定位宽的类型: %s' % s)
+
+
+def type_width_bits(typ, constants=None):
+    base, count = type_layout_bits(typ, constants)
+    return base * count
+
+
+def address_span(area, num, bit, typ, constants=None):
+    """返回 (地址空间 M/I/Q, 位起点, 占用位数)。
+
+    每个元素的占位取「地址单元位宽」与「元素类型位宽」较大者；数组再乘元素数。
+    %MX 起点为 字节号*8+位号，其余前缀按各自的字节/字/双字宽度换算；M/I/Q 三个空间分开。
+    """
+    area = area.upper()
+    if len(area) != 2 or area[0] not in 'MIQ' or area[1] not in 'XBWD':
+        raise ValueError('不支持的直接地址区: %%%s' % area)
+    base, count = type_layout_bits(typ, constants)
+    unit = {'X': 1, 'B': 8, 'W': 16, 'D': 32}[area[1]]
+    if area[1] == 'X':
+        lo = int(num) * 8 + int(bit or 0)
+    else:
+        if bit is not None:
+            raise ValueError('非位地址不应带位号: %%%s%s.%s' % (area, num, bit))
+        lo = int(num) * unit
+    return area[0], lo, max(unit, base) * count
+
+
+@check('addrspan', '地址位级交叉：带 AT 的变量按类型真实位宽算区间，逐对查重叠（多维ARRAY/STRING展开）')
+def check_addr_span(ctx, fails, notes):
+    """把每个带 AT 的声明换算成「地址空间 + 位起点 + 位宽」，同空间内两两比对。
+
+    类型位宽见 type_layout_bits/address_span；M/I/Q 三个地址空间分别计算。
+    一方地址范围完全覆盖另一方的（字/双字里的字节或位视图）单列为叠加并提示确认是否刻意共享；
+    只有部分相交、互不包含的地址一律判为交叉，不靠变量名猜是否有意。
+    无法确定位宽的类型直接判不过，避免旧版把未知类型默认 1 位而漏报重叠。
     """
     head_re = re.compile(r'^(VAR|VAR_GLOBAL|VAR_INPUT|VAR_OUTPUT|VAR_IN_OUT|VAR_TEMP)\b')
     at_re = re.compile(r'^\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s+AT\s+%([A-Z]{2})(\d+)(?:\.(\d+))?\s*:\s*([^;]+)')
-    arr_re = re.compile(r'ARRAY\s*\[\s*(\d+)\s*\.\.\s*(\d+)\s*\]', re.I)
 
-    def bits_of(typ):
-        t = typ.upper()
-        if 'LWORD' in t or 'LINT' in t or 'LREAL' in t:
-            return 64
-        if 'DINT' in t or 'REAL' in t or 'DWORD' in t or 'UDINT' in t:
-            return 32
-        if 'WORD' in t or 'INT' in t or 'UINT' in t:
-            return 16
-        if 'BYTE' in t or 'SINT' in t or 'USINT' in t:
-            return 8
-        return 1
-
+    texts = all_texts(ctx.objs, ctx.strings)
+    constants = collect_int_constants(texts)
     spans = []
-    for name, seq in all_texts(ctx.objs, ctx.strings).items():
+    unknown = []
+    for name, seq in texts.items():
         invar = False
         inblock = False
         for line in seq:
@@ -632,43 +789,37 @@ def check_addr_span(ctx, fails, notes):
             if not m:
                 continue
             nm, area, num, bit, typ = m.groups()
-            area = area.upper()
-            num = int(num)
-            width = bits_of(typ)
-            count = 1
-            ma = arr_re.search(typ)
-            if ma:
-                count = int(ma.group(2)) - int(ma.group(1)) + 1
-            if area == 'MX':
-                lo = num * 8 + int(bit or 0)
-                ln = 1 * count
-            elif area == 'MB':
-                lo, ln = num * 8, 8 * count
-            elif area == 'MW':
-                lo, ln = num * 16, 16 * count
-            elif area == 'MD':
-                lo, ln = num * 32, 32 * count
-            else:
+            try:
+                space, lo, ln = address_span(area, int(num), bit, typ, constants)
+            except ValueError as e:
+                unknown.append((nm, area.upper(), int(num), typ.strip(), str(e)))
                 continue
-            spans.append((nm, area, num, lo, ln))
+            spans.append((nm, area.upper(), int(num), space, lo, ln))
 
     hard = []
     alias = []
     for i, a in enumerate(spans):
         for c in spans[i + 1:]:
-            if a[3] < c[3] + c[4] and c[3] < a[3] + a[4]:
-                la, lc = a[0].lower(), c[0].lower()
-                if la.startswith(lc) or lc.startswith(la):
+            if a[3] != c[3]:
+                continue
+            if a[4] < c[4] + c[5] and c[4] < a[4] + a[5]:
+                a_contains = a[4] <= c[4] and c[4] + c[5] <= a[4] + a[5]
+                c_contains = c[4] <= a[4] and a[4] + a[5] <= c[4] + c[5]
+                if a_contains or c_contains:
                     if (a[0], c[0]) not in alias:
                         alias.append((a[0], c[0]))
                     continue
                 hard.append('%s（%%%s%d）与 %s（%%%s%d）位区间重叠'
                             % (a[0], a[1], a[2], c[0], c[1], c[2]))
+    for nm, area, num, typ, why in unknown[:20]:
+        fails.append('位宽无法确定：%s（%%%s%d : %s）：%s' % (nm, area, num, typ, why))
     for h in hard[:10]:
         fails.append('地址交叉：%s' % h)
     notes.append('地址：%d 个带地址声明，位级交叉 %d 对' % (len(spans), len(hard)))
+    if unknown:
+        notes.append('位宽：%d 个带地址声明的类型无法确定位宽，已判不过' % len(unknown))
     if alias:
-        notes.append('地址：%d 对刻意叠加（名字互为前缀，字与其字节视图）：%s'
+        notes.append('地址：%d 对范围叠加（一方完全覆盖另一方，可能是字与字节/位视图，请确认有意共享）：%s'
                      % (len(alias), '、'.join('%s/%s' % x for x in alias[:4])))
 
 
@@ -682,7 +833,6 @@ def check_ident_refs(ctx, fails, notes):
     """
     head_re = re.compile(r'^(VAR|VAR_GLOBAL|VAR_INPUT|VAR_OUTPUT|VAR_IN_OUT|VAR_TEMP)\b')
     ident_re = re.compile(r'[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*')
-    varish = re.compile(r'^(?:[A-Za-z]{2,3}_|HSet_|Step_|VFD_|LS_|gf_|vf_|arr)', re.I)
     at_re = re.compile(r'^\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s+AT\s+%([A-Z]+)(\d+)(?:\.(\d+))?', re.I)
     KEYWORDS = set('if then else elsif end_if for to by do end_for case of end_case while '
                    'repeat until end_while exit return and or xor not mod true false '
@@ -692,18 +842,6 @@ def check_ident_refs(ctx, fails, notes):
                    'sint usint int uint dint udint lint ulint word dword lword real lreal '
                    'bool byte string wstring'.split())
 
-    def bits(typ):
-        t = typ.upper()
-        if 'LWORD' in t or 'LINT' in t or 'LREAL' in t:
-            return 64
-        if 'DINT' in t or 'REAL' in t or 'DWORD' in t or 'UDINT' in t:
-            return 32
-        if 'WORD' in t or 'INT' in t or 'UINT' in t:
-            return 16
-        if 'BYTE' in t or 'SINT' in t or 'USINT' in t:
-            return 8
-        return 1
-
     declared = set()
     used = set()
     lhs = set()
@@ -712,6 +850,7 @@ def check_ident_refs(ctx, fails, notes):
         invar = False
         intype = False
         inblock = False
+        paren_depth = 0  # 多行调用的实参表内，Name := 是形参名不是变量赋值
         for line in seq:
             s = line
             out = []
@@ -767,16 +906,18 @@ def check_ident_refs(ctx, fails, notes):
                 if word in KEYWORDS or word.startswith('end_'):
                     continue
                 used.add(word)
-            m = re.match(r'\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*(?::=|[SR]=)', code)
-            if m:
-                lhs.add(m.group(1).lower())
+            if paren_depth == 0:
+                m = re.match(r'\s*([A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*)\s*(?::=|[SR]=)', code)
+                if m:
+                    lhs.add(m.group(1).lower())
+            paren_depth = max(0, paren_depth + code.count('(') - code.count(')'))
 
-    missing = sorted(u for u in lhs if u not in declared and varish.match(u))
+    missing = sorted(u for u in lhs if u not in declared and u not in KEYWORDS)
     for u in missing[:20]:
         fails.append('未定义标识符（不分大小写）：%s' % u)
     notes.append('标识符：引用均有声明' if not missing else '标识符：%d 个用了没声明' % len(missing))
 
-    unused = sorted(d for d in declared if d not in seen and varish.match(d))
+    unused = sorted(d for d in declared if d not in seen)
     notes.append('零引用声明 %d 个（ST 里没引用；设备 I/O 映射可能仍按名字引用，删前查设备对象的映射表）：%s'
                  % (len(unused), '、'.join(unused[:8]) if unused else '无'))
 
@@ -870,6 +1011,71 @@ def check_indent(ctx, fails, notes):
     notes.append('缩进检查：多语句 %d 处、嵌套未缩进 %d 处' % (len(bad_multi), len(bad_indent)))
 
 
+@check('fastcmp', '编码器位置、计数器、轴速度等采样值：不用等于某个具体值来捕捉，改用区间、锁存、变化检测或硬件捕捉')
+def check_fast_compare(ctx, fails, notes):
+    """扫描 ST 代码里的相等比较（=，不含赋值 :=、=>、<=、>=、<>）。
+    高速计数、编码器位置、速度、模拟量等每周期都可能跨多步变化的量，拿等于某个值去捕捉会漏。
+    只报证据明确的：一侧是单等于，操作数涉及计数器当前值、轴位置或速度反馈等库字段，或名字带位置、速度、计数、编码器等语义的量。
+    两个快变量之间的 <> 用于“与上次采样比是否变化”是允许的，不报。
+    无法静态追踪的别名、数组映象、库函数输出，仍靠人工复核，不把本项通过当成语义证明。
+    """
+    # 库反馈字段：计数器/轴/过程量的当前值。按通用字段名识别，不绑定某个工程的实例名。
+    field_re = re.compile(
+        r'\.\s*(diValue|fValue|fFrequency|fSetPosition|fActPos|fActualPosition|'
+        r'diActPos|diActPosition|fActVelocity|fActVelocity|of_轴位置|of_轴速度)\b', re.I)
+    name_re = re.compile(
+        r'(位置|编码器|计数|速度|频率|转速|实际值|反馈值|position|encod|counter|velocity|speed|freq|feedback)', re.I)
+    # 单等于：左右不能是 < > ! : = 的一侧；右侧不能是 >（=> 具名输出）
+    eq_re = re.compile(r'(?<![<>=:!])=(?![=>])')
+    hits = []
+    for name, seq in all_texts(ctx.objs, ctx.strings).items():
+        in_block = False
+        for lno, raw in enumerate(seq, 1):
+            s = raw
+            out = []
+            i = 0
+            while i < len(s):
+                if in_block:
+                    j = s.find('*)', i)
+                    if j < 0:
+                        i = len(s)
+                        break
+                    i = j + 2
+                    in_block = False
+                    continue
+                j = s.find('(*', i)
+                k = s.find('//', i)
+                if k >= 0 and (j < 0 or k < j):
+                    out.append(s[i:k])
+                    break
+                if j < 0:
+                    out.append(s[i:])
+                    break
+                out.append(s[i:j])
+                i = j + 2
+                in_block = True
+            code = ''.join(out).strip()
+            if not code:
+                continue
+            for m in eq_re.finditer(code):
+                left = code[:m.start()].strip()
+                right = code[m.end():].strip()
+                # 取比较两侧最近的逻辑边界片段即可，不尝试完整表达式求值
+                lfrag = re.split(r'\b(?:AND|OR|THEN|IF|ELSIF|WHILE|UNTIL|NOT)\b', left, flags=re.I)[-1].strip()
+                # 赋值号右侧的相等比较：左操作数从最后一个 := 之后算，赋值目标名不参与判定
+                if ':=' in lfrag:
+                    lfrag = lfrag.rsplit(':=', 1)[1].strip()
+                rfrag = re.split(r'\b(?:AND|OR|THEN|IF|ELSIF|WHILE|UNTIL|EXIT|RETURN)\b', right, flags=re.I)[0].strip()
+                both = lfrag + ' = ' + rfrag
+                if field_re.search(both) or name_re.search(both):
+                    hits.append('%s:%d: %s' % (name[:8], lno, code[:96]))
+    for h in hits[:12]:
+        fails.append('编码器位置、计数、速度等采样值用了相等比较（改用区间/锁存，或与上次采样做<>变化检测）：%s' % h)
+    notes.append('采样值相等比较：命中 %d 处%s'
+                 % (len(hits), '' if len(hits) <= 12 else '（只列前12处）'))
+    notes.append('本项是静态提示，不证明所有变化过程都已正确捕捉；别名赋值与库输出请人工复核')
+
+
 @check('zip-format', 'zip 容器格式：条目名序列、压缩方式与条目属性要与基线一致；写回方式改变是 IDE 打开断言的常见原因')
 def check_zip_format(ctx, fails, notes):
     """改工程文件时最容易踩的坑：重写 zip 时改变了容器写法。
@@ -895,14 +1101,24 @@ def check_zip_format(ctx, fails, notes):
     base = infos(ctx.baseline)
     bnames = [x[0] for x in base]
     cnames = [x[0] for x in cur]
-    if bnames != cnames:
-        added = [n for n in cnames if n not in bnames]
-        removed = [n for n in bnames if n not in cnames]
-        fails.append('条目序列与基线不同：多 %d 条、少 %d 条（顺序变化也算；%s%s）'
+    added = [n for n in cnames if n not in bnames]
+    removed = [n for n in bnames if n not in cnames]
+    if added or removed:
+        fails.append('条目集合与基线不同：多 %d 条、少 %d 条（%s%s）'
                      % (len(added), len(removed),
                         ('新增 ' + '、'.join(added[:2])) if added else '',
                         ('；缺少 ' + '、'.join(removed[:2])) if removed else ''))
         return
+    # 对象源码(.object/.meta)的相对顺序必须稳定；IDE 自己保存时会重排尾部编译缓存 .auxiliary，
+    # 那是缓存不是工程内容，只记提示，不判不过。字符串表虽也是 .auxiliary，却承载对象字符串索引，
+    # 不参与“缓存可重排”的豁免（它按名比较字节，下面仍会列出变化）。
+    def stable_names(names):
+        return [n for n in names if n.endswith('.object') or n.endswith('.meta')]
+    if stable_names(bnames) != stable_names(cnames):
+        fails.append('对象条目(.object/.meta)的顺序与基线不同：这不是缓存重排，需按基线顺序写回')
+        return
+    if bnames != cnames:
+        notes.append('辅助缓存条目顺序与基线不同（IDE保存可重排，不影响对象顺序）')
     bad_ct = [n for n, ct, *_ in cur if dict((x[0], x[1]) for x in base).get(n) != ct]
     if bad_ct:
         fails.append('与基线压缩方式不一致：%d 条（如 %s）——重写时沿用原条目 compress_type'
@@ -990,4 +1206,3 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
-

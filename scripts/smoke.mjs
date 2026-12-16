@@ -16,8 +16,8 @@ import { fileURLToPath } from 'node:url'
 
 import { apply, inject, name as pluginName } from '../index.js'
 
-const EXPECTED_TOOLS = 29
-const EXPECTED_COMMANDS = 22
+const EXPECTED_TOOLS = 30
+const EXPECTED_COMMANDS = 23
 
 let failed = 0
 const pass = (m) => console.log(`  ok   ${m}`)
@@ -119,11 +119,12 @@ function checkRegistrations() {
     const schema = tool.parameters
     if (!schema || schema.type !== 'object' || typeof schema.properties !== 'object') fail(`工具 ${toolName} 参数 schema 不合法`)
   }
-  // 改程序四个工具必须全在：规范搬了、工具没注册等于白搬。
-  const EDIT_TOOLS = ['codesys-edit-check', 'codesys-set-text', 'codesys-libs', 'codesys-open-check']
+  // 改程序五个工具必须全在：规范搬了、工具没注册等于白搬。
+  const EDIT_TOOLS = ['codesys-edit-check', 'codesys-libs', 'codesys-open-check', 'dpa-edit', 'dvp-edit']
   for (const name of EDIT_TOOLS) {
-    if (!tools.has(name)) fail(缺改程序工具 )
+    if (!tools.has(name)) fail(`缺改程序工具 ${name}`)
   }
+  if (!commands.has('dvp-edit-check')) fail('缺改后命令 dvp-edit-check')
 
   // DVP 专项工具必须全在：一个问一件事，少了就等于退回整份报告。
   const DVP_TOOLS = ['dvp-structure', 'dvp-nets', 'dvp-device-usage', 'dvp-free-space', 'dvp-diff']

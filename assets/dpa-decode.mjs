@@ -380,6 +380,35 @@ writeFileSync(join(outDir, '90-全量记录.jsonl'), jsonl.join('\n') + '\n', 'u
 const elByType = new Map()
 for (const el of elements) { const k = `Type${el.type}/SubType${el.subType}`; elByType.set(k, (elByType.get(k) || 0) + 1) }
 const addrTop = [...addrMap.entries()].sort((a, b) => (b[1].read + b[1].write) - (a[1].read + a[1].write)).slice(0, 20)
+
+// 控件地址体检：在解码阶段先查DIAScreen会拒绝的读写地址。
+// ① 出现的ReadVar/WriteVar/ReadVar2/WriteVar2不得为None或空，且必须是完整地址（连接前缀@字/位地址）；
+// ② 按元件职责要求主地址：Type2/SubType1状态指示必须有读地址；Type1/SubType3、4保持型写入按钮必须有写地址；
+//    Type6/SubType1数值输入至少有读或写地址；Type1/SubType10纯换画面键、Type10静态文字无地址正常。
+const ADDRESS_RE = /^\{[^}\r\n]+\}\d+@%?[A-Za-z]+\d+(?:\.\d+)?$/
+const auditRows = [], auditIssues = []
+for (const el of elements) {
+  const kv = new Map(el.rec.kv)
+  const valid = v => typeof v === 'string' && v !== 'None' && ADDRESS_RE.test(v)
+  for (const k of ['ReadVar', 'WriteVar', 'ReadVar2', 'WriteVar2']) {
+    if (!kv.has(k)) continue
+    const v = kv.get(k)
+    if (!v || v === 'None') auditIssues.push([el.screen.no, el.screen.name, el.no, `${el.type}/${el.subType}`, k, v, '地址字段为空或None'])
+    else if (!ADDRESS_RE.test(v)) auditIssues.push([el.screen.no, el.screen.name, el.no, `${el.type}/${el.subType}`, k, v, '地址格式不合法'])
+    auditRows.push([el.screen.no, el.screen.name, el.no, `${el.type}/${el.subType}`, k, v])
+  }
+  const hasRead = valid(kv.get('ReadVar')) || valid(kv.get('ReadVar2'))
+  const hasWrite = valid(kv.get('WriteVar')) || valid(kv.get('WriteVar2'))
+  const role = `${el.type}/${el.subType}`
+  if (role === '2/1' && !hasRead) auditIssues.push([el.screen.no, el.screen.name, el.no, role, 'ReadVar', '', '状态指示/多状态文字元件缺少读地址'])
+  if ((role === '1/3' || role === '1/4') && !hasWrite) auditIssues.push([el.screen.no, el.screen.name, el.no, role, 'WriteVar', '', '写入按钮缺少写地址'])
+  if (role === '6/1' && !hasRead && !hasWrite) auditIssues.push([el.screen.no, el.screen.name, el.no, role, 'ReadVar/WriteVar', '', '数值输入元件读写地址都缺失'])
+}
+writeFileSync(join(outDir, '21-控件地址体检.tsv'), tsv([
+  ['严重度', '画面序号', '画面名', '元件序号', 'Type/SubType', '字段', '值', '问题'],
+  ...auditIssues.map(x => ['错误', x[0], x[1], x[2], x[3], x[4], x[5], x[6]]),
+  ...auditRows.map(r => ['通过', r[0], r[1], r[2], r[3], r[4], r[5], '']),
+]), 'utf8')
 const md = [
   `# ${basename(dpaPath, extname(dpaPath))} · HMI 解码报告（台达 DIAScreen .dpa）`,
   '', `文件头: ${fileHeader}`, '',
@@ -394,11 +423,16 @@ const md = [
   ...screens.map(s => `| ${s.no} | ${s.name} | ${s.title || ''} | ${s.doc} | ${s.elements.length} |`),
   '', '## 元件类型分布', '',
   ...[...elByType.entries()].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([k, v]) => `- ${k}: ${v}`),
+  '', '## 控件地址体检', '',
+  auditIssues.length
+    ? `- ❌ 发现问题 ${auditIssues.length} 条：` + auditIssues.map(x => `画面${x[0]}「${x[1]}」元件${x[2]}（Type${x[3]}）${x[4]}=${x[5] || '（无）'}：${x[6]}`).join('；')
+    : `- ✅ 通过：${auditRows.length} 个读写地址字段格式合法，需要主地址的元件均未缺失`,
   '', '## 地址（引用次数前 20）', '', '| 地址 | 屏读 | 屏写 | 其它 |', '|---|---|---|---|',
   ...addrTop.map(([a, v]) => `| ${a} | ${v.read} | ${v.write} | ${v.other} |`),
   '', '## 产物', '',
   '- `10-画面.tsv` / `11-元件.tsv` / `12-状态.tsv`：画面、元件、状态（文字、配色、字体）',
   '- `13-地址表.tsv` / `16-地址引用明细.tsv` / `15-变量映射.tsv`：地址统计与逐条引用',
+  '- `21-控件地址体检.tsv`：元件读写地址格式与必填检查（错误＋通过明细）',
   '- `14-文字.tsv`：全部文字　`20-图片/`：图片库 PNG　`17-内嵌库.tsv`：内嵌 SQLite 表内容　`30-宏/`：宏与脚本原文',
   '- `19-口令与权限.tsv`：画面口令、子宏口令、FTP 口令、元件安全等级、内嵌库口令表清单',
   '- `18-二进制清单.tsv` + `91-二进制块/`：其余二进制载荷（含 SQLite 库文件）',
@@ -411,5 +445,6 @@ console.log([
   `画面 ${stat.画面数} ｜ 元件 ${stat.元件数} ｜ 状态 ${stat.状态数} ｜ 地址 ${stat.地址数} ｜ 文字 ${stat.文字条数} ｜ 图片 ${stat.图片数}`,
   `节 ${stat.节数} ｜ 记录 ${stat.记录数} ｜ 键值 ${stat.键值对数} ｜ 内嵌块 ${stat.内嵌块数} ｜ 内嵌库 ${stat.内嵌库.join(',') || '无'}`,
   `头部残留 ${stat.头部残留字节} 字节 ｜ 图片库覆盖 ${pictureCover.join(',')}`,
+  auditIssues.length ? `地址体检 ❌ ${auditIssues.length} 条：${auditIssues.map(x => `画面${x[0]}元件${x[2]} ${x[4]}=${x[5] || '（无）'}（${x[6]}）`).join('；')}` : `地址体检 ✅ ${auditRows.length} 个读写地址字段通过`,
   `产物目录: ${outDir}`,
 ].join('\n'))
