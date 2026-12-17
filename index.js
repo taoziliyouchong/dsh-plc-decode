@@ -28,7 +28,9 @@ import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { writeSmartPack, writeSourcePack } from './assets/decode-pack.mjs'
 import { registerHmi } from './hmi.js'
 import { apply as applyLadder, maybeLadderHint } from './ladder.js'
-import { apply as applyView } from './view/index.js'
+import { apply as applyView, buildCodesysSpeedView, buildSmartSpeedView, buildSpeedView, notifySpeedView } from './view/index.js'
+import { buildCodesysQuickRead, buildSmartQuickRead } from './assets/dvp-quickread.mjs'
+import { registerSmartEdit } from './assets/siemens-smart-edit.mjs'
 import { platformOf } from './assets/platform.mjs'
 
 export const name = 'dsh-plc-decode'
@@ -458,7 +460,10 @@ function decodeContainer(raw) {
   throw new Error(`不是可识别的 SMART 文件（magic: ${magic}），支持 .smart（SH3 头）/ .smartlib（DEM 头）`)
 }
 
-/** 提取所有可读串（GBK 中文 + ASCII） */
+/** 提取所有可读串（GBK 中文 + ASCII）。
+ *  ASCII 另收两个大写字母组成的引脚标签（EN/IN/PT/RW/CU/PV 等）：它们在盒模板里是独立的
+ *  两字符字段，旧门槛 j-i>=3 会把它们整批漏掉，检索引脚名时查无此项。小写/符号混杂的
+ *  两字节片段多是二进制数值噪声，仍不收。 */
 function extractTexts(data) {
   const out = []
   const len = data.length
@@ -477,7 +482,8 @@ function extractTexts(data) {
     } else if (b >= 0x20 && b < 0x7F) {
       let j = i
       while (j < len && data[j] >= 0x20 && data[j] < 0x7F) j += 1
-      if (j - i >= 3) out.push({ off: i, text: data.subarray(i, j).toString('ascii') })
+      const ascii = data.subarray(i, j).toString('ascii')
+      if (j - i >= 3 || (j - i === 2 && /^[A-Z]{2}$/.test(ascii))) out.push({ off: i, text: ascii })
       i = j
     } else {
       i += 1
@@ -667,7 +673,7 @@ function findSymbols(data, start, end, areaMap, smByteMode) {
 
 /** V 区（用户变量）符号行：`02 00 <len:2> <名> 00 01 02 00 <type> <area:4> <addr:4>`
  *  二进制验证：type=1 bit(→Vx.y)/2 B/4 W/8 D；area=0x10 为 V 区。
- *  速比类变量（中文命名的 速比 / 实际速度 / 最高速度 等）只有这种行格式，findSymbols 的 M/I/Q 行不覆盖。 */
+ *  中文命名的 V 区变量只有这种行格式，findSymbols 的 M/I/Q 行不覆盖。 */
 function findVSymbols(data, start, end) {
   const rows = []
   for (let i = start; i < end - 24;) {
@@ -1129,7 +1135,7 @@ function decodeSmartFile(file, outDir, base) {
     })
   }
   const userSyms = findSymbols(data, sym.start, sym.end, { 0x01: 'I', 0x02: 'Q', 0x20: 'M', 0x40: 'T', 0x200: 'SM' }, false)
-  // 合并 V 区用户变量符号（如速比、实际速度这类中文命名变量），避免漏表
+  // 合并 V 区中文命名的用户变量符号，避免漏表
   for (const s of findVSymbols(data, sym.start, sym.end)) {
     if (!userSyms.some(u => u.addr === s.addr && u.name === s.name)) userSyms.push(s)
   }
@@ -1266,7 +1272,7 @@ function parseSmartOnce(file) {
     blockStreams.push({ name: pou[k].name, ops: extractOpsStream(data, a, b) })
   }
   const userSyms = findSymbols(data, sym.start, sym.end, { 0x01: 'I', 0x02: 'Q', 0x20: 'M', 0x40: 'T', 0x200: 'SM' }, false)
-  // 合并 V 区用户变量符号（如速比、实际速度这类中文命名变量），避免漏表
+  // 合并 V 区中文命名的用户变量符号，避免漏表
   for (const s of findVSymbols(data, sym.start, sym.end)) {
     if (!userSyms.some(u => u.addr === s.addr && u.name === s.name)) userSyms.push(s)
   }
@@ -1490,7 +1496,7 @@ function buildPouStructureReport(file, data, pou, pouFilter) {
   const L = []
   L.push('# S7-200 SMART 子程序内部结构')
   L.push('')
-  L.push('> ✓ 网络拓扑（并联/串联）与沿触点（P/N）**本工程文件里就能解出来**：用工具 `smart-lad`（`node assets/smart-lad.mjs <工程.smart> [块名]`）直接打印每块每网络的 LAD 指令序列（已用导出的 STL 回归：主程序 17/17 逐条一致）。**不必再让用户从软件导出 STL**；导出 STL 只在需要交叉核对时用。')
+  L.push('> ✓ 网络拓扑（并联/串联）与沿触点（P/N）**在本工程文件里就能解出来**：用工具 `smart-lad`（`node assets/smart-lad.mjs <工程.smart> [块名]`）直接打印每块每网络的 LAD 指令序列；比较指令语法可用 `smart-opcal` 拿导出的 STL 核对。**不必再让用户从软件导出 STL**；导出 STL 只在需要交叉核对时用。')
   L.push('')
   L.push(`- 源文件: \`${file}\``)
   L.push(`- 项目名: ${projName || '—'}；块数: ${pou.length}`)
@@ -1794,7 +1800,7 @@ function buildSmReport(kind, version, want, projName, innerVer, pou, records, us
 }
 
 /** 地址占用与空闲段分析（加功能前的地址规划三查询）
- *  - 有符号名 → 一律不动（哪怕符号是"备用开/备用关"这类预留坑）
+ *  - 有符号名 → 一律不动（有名字的坑位可能是预留功能）
  *  - 无名字但程序已引用 → 也不动（如无名 VW202 在点动链在用）
  *  - 只从「无符号名 + 无程序引用 + 成组连续」的段里取
  *  type 前缀: W=VW D=VD B=VB X=位(按字节算)
@@ -1830,7 +1836,7 @@ function freeSpaceReport(userSyms, records, ptrRefs) {
   L.push('')
   L.push('## 3.5 地址占用与空闲段（加功能时按此选地址）')
   L.push('')
-  L.push('> 规则：**有符号名的地址一律不动**（含"备用开/备用关"这类预留坑——那是有名字的坑位，动它=毁掉预留功能）；**无名字但程序已引用**的也不动；只从「无符号名 + 无引用 + 成组连续」的段里取。')
+  L.push('> 规则：**有符号名的地址一律不动**（有名字的坑位可能是预留功能，不按名字判断它没用）；**无名字但程序已引用**的也不动；只从「无符号名 + 无引用 + 成组连续」的段里取。')
   L.push('')
   L.push('### A. 有符号名（保留，勿动）')
   L.push('')
@@ -2576,7 +2582,7 @@ function whitespaceOnly(oldLines, newLines) {
   return nonEmpty(oldLines) === nonEmpty(newLines)
 }
 
-const CODE_LIKE = /(:=|IF\b|AND\b|OR\b|THEN\b|END_IF|FOR\b|CASE\b|\(CLK|PROGRAM|FUNCTION_BLOCK|VAR_|END_VAR|MC_|gb_|HSet_|DI_|DO_|HAlm_)/
+const CODE_LIKE = /(:=|IF\b|AND\b|OR\b|THEN\b|END_IF|FOR\b|CASE\b|WHILE\b|REPEAT\b|PROGRAM|FUNCTION_BLOCK|FUNCTION\b|VAR_|END_VAR|END_CASE)/
 
 const strContent = (d) => d.replace(/^\[\d+\]\s*/, '')
 
@@ -2782,7 +2788,7 @@ export function compareDecodedDirs(oldDir, newDir, opts = {}) {
 
   const conclusion = []
   if (realChanges.length === 0 && added.length === 0 && removed.length === 0) {
-    conclusion.push('**结论：程序逻辑无变化。** 差异仅来自字符串表重建 / 空白 / 解码噪音，时序图与工艺文档可保持有效。')
+    conclusion.push('**结论：程序逻辑无变化。** 差异仅来自字符串表重建 / 空白 / 解码噪音，相关文档可保持有效。')
   } else {
     conclusion.push(`**结论：发现 ${realChanges.length} 个源码对象有真实逻辑变化${added.length ? `、${added.length} 个新增对象` : ''}${removed.length ? `、${removed.length} 个删除对象` : ''}，请按第 2 节逐项核对。`)
   }
@@ -2845,10 +2851,39 @@ const SKILLS = [
     description: '台达 WPLSoft .dvp 直接改文件的规则：格子图列/5字节格、头部已用格子字节数、行表列号与步号、GBK设备批注、能改的等长换址与不能凭读侧渲染乱改的比较/分支收尾编码；改完静态复核并由人用 WPLSoft 实开编译。要改 .dvp 内容或核对写回时加载。',
     file: 'delta-dvp-edit-workflow.md',
   },
+  {
+    name: 'smart-edit-workflow',
+    description: '直接改西门子 S7-200 SMART .smart 的规则：按动作选段落批注、变量标签新增、LAD 网络定点修改或同 POU 克隆新增；参数只认文件、输出、POU 名、网络序号、坐标与字段值，写入走插件文件级工具，不启动软件、不生成编译 STL，实开由人确认。要改 .smart 内容或核对写入范围时加载。',
+    file: 'smart-edit-workflow.md',
+  },
 ]
+
+/* ---------- 速读件接进读取路径 ---------- */
+/**
+ * 速读.md 是给 AI 先读的压缩表；索引里不写这一行，AI 按索引只会去读报告/源码，速读生成等于白做。
+ * 写进 CoDeSys/DVP 的 00-索引.md「读法」段与 SMART 的 00-目录.md「怎么查」段；速读没生成成功就不写。
+ */
+function markQuickReadEntry(outd) {
+  if (!outd || !existsSync(join(outd, '速读.md'))) return
+  const entry = '- **AI 先读 速读.md**：每网络（块）一行，条件｜动作｜读写地址；要确认某条再回 解码报告.md / pous/ / 程序.lad；地址总表在 地址索引.csv。\n'
+  for (const [name, mark] of [
+    ['00-索引.md', '## 读法\n'],
+    ['00-目录.md', '## 怎么查（按问题挑一条，别整份读文件）\n'],
+  ]) {
+    const p = join(outd, name)
+    if (!existsSync(p)) continue
+    const txt = readFileSync(p, 'utf8')
+    if (txt.includes('**AI 先读 速读.md**')) continue
+    const at = txt.indexOf(mark)
+    if (at < 0) continue
+    const cut = at + mark.length
+    writeFileSync(p, txt.slice(0, cut) + '\n' + entry + txt.slice(cut).replace(/^\n+/, '\n'), 'utf8')
+  }
+}
 
 export function apply(ctx, config = {}) {
   registerDvpTools(ctx)
+  registerSmartEdit(ctx)
   // 2026-11-05：读插件配置的归档根目录（config.archiveDir）。不配置时保持旧行为不变。
   const cfg = config && typeof config === 'object' ? config : {}
   if (typeof cfg.archiveDir === 'string' && cfg.archiveDir.trim()) ARCHIVE_ROOT = cfg.archiveDir.trim()
@@ -2897,7 +2932,39 @@ export function apply(ctx, config = {}) {
       if (kind === 'project' || kind === 'dvp') {
         const result = await decodeCodesysProject(ctx, abs, exec.signal, exec, outDir, sessionBase(exec?.agent))
         const tail = String(result.kind).includes('加密') ? '00-目录.md' : '00-索引.md'
-        return { ok: true, text: `已解码完成（类型: ${result.kind}）\n输出目录: ${result.outd}\n${result.text}\n下一步: 先读 ${join(result.outd, tail)}` + maybeLadderHint() + reportHint(result.outd, result.kind === 'dvp' ? 'dvp' : 'codesys', abs) }
+        let speedNote = ''
+        let quickOk = false
+        const nextOf = () => quickOk
+          ? `下一步: 先读 ${join(result.outd, '速读.md')}（每网络一行；要细节再回 ${tail}）`
+          : `下一步: 先读 ${join(result.outd, tail)}`
+        if (kind === 'dvp') {
+          const built = await buildSpeedView(ctx, abs, result.outd)
+          speedNote = built.ok
+            ? `\n速览: ${join(result.outd, '程序速览.md')}`
+            : `\n速览生成失败: ${built.text}`
+          if (built.ok) {
+            if (built.quick !== undefined && built.quick.ok === true) {
+              quickOk = true
+              markQuickReadEntry(result.outd)
+              speedNote += `\n速读: ${join(result.outd, '速读.md')}\n地址索引: ${join(result.outd, '地址索引.csv')}`
+            } else {
+              speedNote += `\n速读生成失败: ${(built.quick && built.quick.text) || '未知原因'}`
+            }
+            notifySpeedView(exec?.agent, abs)
+          }
+        } else {
+          const built = buildCodesysSpeedView(result.outd, abs)
+          const quick = buildCodesysQuickRead(result.outd, abs)
+          speedNote = built.ok
+            ? `\n速览: ${join(result.outd, '程序速览.md')}`
+            : `\n速览生成失败: ${built.text}`
+          if (quick.ok) { quickOk = true; markQuickReadEntry(result.outd) }
+          speedNote += quick.ok
+            ? `\n速读: ${join(result.outd, '速读.md')}\n地址索引: ${join(result.outd, '地址索引.csv')}`
+            : `\n速读生成失败: ${quick.text}`
+          if (built.ok) notifySpeedView(exec?.agent, abs)
+        }
+        return { ok: true, text: `已解码完成（类型: ${result.kind}）\n输出目录: ${result.outd}\n${result.text}\n${nextOf()}` + speedNote + maybeLadderHint() + reportHint(result.outd, result.kind === 'dvp' ? 'dvp' : 'codesys', abs) }
       }
       if (kind === 'hmismart') {
         throw new Error(
@@ -2908,7 +2975,22 @@ export function apply(ctx, config = {}) {
         )
       }
       const result = kind === 'smart' ? decodeSmartFile(abs, outDir, sessionBase(exec?.agent)) : decodeSmartLib(abs, outDir, sessionBase(exec?.agent))
-      return { ok: true, text: `已解码完成（类型: ${kind}）:\n${result.proceed}` + maybeLadderHint() + reportHint(result.outdir ?? outDir ?? join(sessionBase(exec?.agent), '解码归档'), 'smart', abs) }
+      let quickNote = ''
+      if (kind === 'smart') {
+        const speed = buildSmartSpeedView(result.outdir, abs)
+        const quick = buildSmartQuickRead(result.outdir, abs)
+        if (quick.ok) markQuickReadEntry(result.outdir)
+        quickNote = quick.ok
+          ? `\n下一步: 先读 ${join(result.outdir, '速读.md')}（每块/网络一行；要细节再回 00-目录.md）`
+          : ''
+        quickNote += speed.ok
+          ? `\n速览: ${join(result.outdir, '程序速览.md')}`
+          : `\n速览生成失败: ${speed.text}`
+        quickNote += quick.ok
+          ? `\n速读: ${join(result.outdir, '速读.md')}\n地址索引: ${join(result.outdir, '地址索引.csv')}`
+          : `\n速读生成失败: ${quick.text}`
+      }
+      return { ok: true, text: `已解码完成（类型: ${kind}）:\n${result.proceed}` + quickNote + maybeLadderHint() + reportHint(result.outdir ?? outDir ?? join(sessionBase(exec?.agent), '解码归档'), 'smart', abs) }
     },
   })
 
@@ -3371,7 +3453,7 @@ export function apply(ctx, config = {}) {
       type: 'object',
       properties: {
         file: { type: 'string', description: '.smart 工程文件路径。' },
-        block: { type: 'string', description: '可选：块名（如 主程序／自动）；不填则输出全部块。' },
+        block: { type: 'string', description: '可选：块名；不填则输出全部块。' },
         net: { type: 'string', description: '可选：只看该块的第 N 个网络（配合 block 用）。' },
       },
       required: ['file'],

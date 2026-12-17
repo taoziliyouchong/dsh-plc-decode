@@ -4,9 +4,17 @@
 
 [中文](README.md) | **English**
 
-Read PLC project files directly inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH): the plugin detects the format from the file header, decodes the project into readable reports and structured data, and provides project diffing, address audits, element-level read/write analysis and ladder-logic reconstruction. Decoded programs can also be browsed block by block in a sidebar pane. The same plugin row also covers HMI projects: screens, controls, tags and addresses; for Weintek EasyBuilder Pro it reads the compiled output of the project and decodes screens, text objects, alarm events and text-library entries; for Delta DIAScreen it decodes screens, elements, addresses, texts, the picture bank and the embedded SQLite database, audits the read/write address fields of controls, and can rewrite existing `.dpa` control addresses to a new file with `dpa-edit`. For Delta WPLSoft `.dvp`, `dvp-edit` can rewrite device comments or swap equal-length records to a new file and check the result statically.
+Read industrial project files inside [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) and **partially modify the contents and variables of all three decoded PLC programs**. The plugin detects the format from the file header, decodes the project into readable reports, structured data and a semantic navigation layer, and provides project diffing, address audits, element-level read/write analysis and ladder-logic reconstruction. Decoded programs can also be browsed block by block in a sidebar pane.
 
-**Read-only by default**: decoding, diffing and checking never modify the source files. The editing side (binary `.project` edits, `.dvp` device-comment and equal-length record edits, direct `.dpa` control-address edits) ships the specs, criteria, reference implementations and dedicated tools — you perform the write yourself, keep your own backup first, run the post-edit checks, and only the editor can tell whether it opens. The headless (`--noUI`) script interface is used for read-only diagnostics only.
+**All three decoded programs can now be partially modified** — every write goes to a new file and the original is kept:
+
+- **CoDeSys / LeadSysStudio `.project` (program and variables)**: edit text lines, remove declarations, adjust records, keep task call entries in sync, clear persistent variables in all three places, add a real Action object to an existing PROGRAM, and batch parse, compare and sort PLC addresses. Ships the `codesys-edit-workflow` spec and reference implementations (`quick_edit.py`, `st_edit.py`, `add_action.py`, `addr_compare.py`), post-edit static checks, and a read-only check of whether the local LeadSys Studio can open the project.
+- **Delta WPLSoft `.dvp` (device comments and equal-length records)**: `dvp-edit` rewrites GBK device comments (variable names, notes), or swaps equal-length 5-byte records inside the program grid at an exact hit count (same-kind registers, bits, constants). Static post-edit verification is included.
+- **Siemens S7-200 SMART `.smart` (variable labels, comments, LAD networks)**: `smart-edit` offers four controlled actions — write a section comment, add one variable label for an unnamed VW address, edit an existing LAD network (insert a series normally-closed contact or change an integer constant argument), and add a new network at the end of a POU (clone an existing network, or synthesize a single-row rung of series contacts followed by a SET/RESET coil from the project's own templates). The result is decompressed, re-parsed and checked against untouched regions before success is reported.
+
+In addition, `dpa-edit` rewrites existing control variable addresses in Delta DIAScreen `.dpa` files to a new file and audits them. The same plugin row also covers HMI projects: screens, controls, tags and addresses; for Weintek EasyBuilder Pro it reads the compiled output and decodes screens, text objects, alarm events and text-library entries; for Delta DIAScreen it decodes screens, elements, addresses, texts, the picture bank and the embedded SQLite database.
+
+**Read-only by default, edits are controlled**: decoding, diffing and checking never modify source files; the three editing sides above and `.dpa` address edits only read and write files, start or close no engineering software, and never write to the original path. Specs, criteria, reference implementations and dedicated tools ship with the package — what to change is your decision. Keep your own backup first, run the post-edit checks, and only a person in the visible editor can confirm the result opens or compiles. The headless (`--noUI`) script interface is used for read-only diagnostics only; changes not listed here are not promised (see Known limits).
 
 ## Supported files
 
@@ -53,9 +61,9 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 
 | Tool | Purpose |
 |---|---|
-| `plc-decode` | Unified entry: detect the four PLC formats and dispatch; args `file`, optional `outDir` |
+| `plc-decode` | Unified entry: detect the four PLC formats and dispatch; args `file`, optional `outDir`; produces the semantic index, quick-read files and sidebar overview after decoding |
 | `smart-pou-structure` | Internal structure of one POU: interface parameters (L-area address + type), box-level instruction chain, call sites and arguments |
-| `smart-lad` | Ladder reconstruction: per block and network, the LAD instruction sequence (LD/A/O/AN/ON, EU/ED, LPS/LRD/LPP, coils, comparisons, instruction-box placeholders) |
+| `smart-lad` | Ladder reconstruction: per block and network, the LAD instruction sequence (LD/A/O/AN/ON, EU/ED, LPS/LRD/LPP, coils, comparisons with their second operand, instruction-box and subroutine arguments) |
 | `smart-opcal` | Comparison-instruction syntax check: line-by-line against the STL exported from the same project |
 | `smart-ladder-elements` | Element-level read/write judgement for one address (or a batch) |
 | `smart-net-trace` | Network trace: elements, write coils, boxes and constants in offset order |
@@ -73,6 +81,12 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `ladder-dvp` | Delta `.dvp` → text ladder, optionally limited to a line range |
 | `ladder-from-stl` | Statement list (STL) → text ladder plus a mechanical explanation per network |
 | `ladder-render` | Render a network description (spec JSON) into the fixed text-ladder layout |
+| `dvp-structure` | Delta `.dvp` program structure: how many sections, each section's leading instruction, counts of conditions / outputs / instruction boxes |
+| `dvp-nets` | Every instruction of one section (or all sections), with its index |
+| `dvp-device-usage` | Where a device (`M100` / `D200` / `T0`) appears: section and instruction index |
+| `dvp-free-space` | Device usage and contiguous free ranges: where to put a new address |
+| `dvp-diff` | What differs between two `.dvp` files: section count, instruction count, first differing instruction |
+| `smart-edit` | Controlled S7-200 SMART `.smart` editor (new file only, starts no software): `comment` writes a section comment; `add-var-label` adds one variable label for an unnamed VW address; `edit-network` turns empty horizontal line cells of a given LAD network into series normally-closed contacts, or changes non-negative integer literal arguments of instruction boxes; `add-network` clones an existing network of the same POU to its end, or synthesizes a single-row rung of series contacts plus a SET/RESET coil from the project's own templates when given `rung`; the output is inflated, re-parsed and checked against untouched regions |
 | `codesys-edit-check` | Post-edit container check: compare zip entry order, compression and attributes against a baseline, list byte-different entries (run after editing in place) |
 | `codesys-libs` | Read-only library check: copy the project to a temp directory, have the editor open/close only that temporary copy headlessly, and list the editor's "cannot open library" messages |
 | `codesys-open-check` | Read-only open check: copy to a temp directory, have the editor open/close only that temporary copy headlessly, and answer "can the IDE load it" (run after every edit) |
@@ -111,12 +125,13 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 
 | Skill | What it covers |
 |---|---|
-| `plc-decode-workflow` | Decoding ground rules: get the export first, pair every judgement with a check, two CoDeSys traps, a route for new formats |
-| `smart-read-project-workflow` | Reading .smart / .smartlib: container → blocks → instructions → operands → symbol tables, format constants, read/write judgement and limits |
-| `delta-dvp-workflow` | Reading .dvp: decoding flow, instruction-encoding reference, known limits |
-| `codesys-edit-workflow` | Editing `.project`: container and record-container format, the two "rebuild byte-for-byte before editing" criteria, a working parse/build implementation, post-edit checks and known limits; headless is read-only diagnostics and saving in the IDE is done by a person in the visible UI |
+| `plc-decode-workflow` | Decoding ground rules: get the export first, pair every judgement with a check, two CoDeSys traps, a route for new formats, and the semantic navigation entry for all three PLC formats |
+| `smart-read-project-workflow` | Reading .smart / .smartlib: container → blocks → instructions → operands → symbol tables, format constants, pin attribution, read/write judgement, LAD instruction-sequence rules and limits |
+| `delta-dvp-workflow` | Reading .dvp: decoding flow, instruction-encoding reference, semantic navigation and context queries, known limits |
+| `codesys-edit-workflow` | Editing `.project`: container and record-container format, the two "rebuild byte-for-byte before editing" criteria, a working parse/build implementation, adding Action objects and comparing addresses, post-edit checks and known limits; headless is read-only diagnostics and saving in the IDE is done by a person in the visible UI |
 | `dpa-edit-workflow` | Direct binary editing of Delta DIAScreen `.dpa` control addresses: container and body structure, editable field boundaries, length and gzip re-encoding, post-edit structure and change-scope checks |
 | `delta-dvp-edit-workflow` | Editing Delta WPLSoft `.dvp` directly: grid columns and 5-byte cells, header used-grid byte count, line-table column/step entries, GBK device comments, controlled equal-length address swaps and comment edits, post-edit static checks and the human open/compile boundary |
+| `smart-edit-workflow` | Editing Siemens `.smart` directly: the four controlled actions (section comments, VW variable labels, targeted LAD network edits, cloning or template-based new networks), parameters, rejection conditions, post-write verification and limits |
 | `hmi-decode-workflow` | Reading HMI formats (.hmismart database read, .dpa, …) |
 | `ladder-workflow` | Ladder text layout rules and auto-rendering |
 
@@ -126,14 +141,29 @@ By default the plugin writes to `解码归档/<platform layer>/<project folder n
 
 | Format | Main files |
 |---|---|
-| `.project` | `00-索引.md` (read this first), `pous/<POU>.txt` (ST sources), `工程内容报告.md`, `全部字符串.txt`, `对象表.md`, `项目树.md` |
-| `.dvp` | `00-索引.md`, `解码报告.md` (structure / section comments / device comments / instruction table) |
-| `.smart` / `.smartlib` | `00-目录.md` (read this first), `解码报告.md`, `程序.lad`, `元素记录.tsv`, `符号地址.tsv`, `分析.md`, `记录.json`, `字符串全录.txt` |
+| `.project` | `00-索引.md` (read this first), `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `pous/<object>.txt` (readable ST sources), `raw/` (raw-string evidence), `工程内容报告.md`, `全部字符串.txt`, `对象表.md`, `项目树.md`, `程序速览.md` |
+| `.dvp` | `00-索引.md`, `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md` (structure / section comments / device comments / instruction table), `程序速览.md`, optional `程序解读.md` |
+| `.smart` / `.smartlib` | `00-目录.md` (read this first), `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md`, `程序.lad`, `程序速览.md`, `元素记录.tsv`, `符号地址.tsv`, `分析.md`, `记录.json`, `字符串全录.txt` |
 | `.hmismart` | `HMI解码报告.md`, `00-格式说明.md`, `10-画面.tsv`, `11-元件.tsv`, `12-文本.tsv`, `13-变量.tsv`, `14-对象类型.tsv`, `15-屏上文本.tsv`, `16-地址对照.tsv`; binary-scan output when no LocalDB |
 | `.fsprj` | `画面.tsv`, `控件.tsv`, `控件地址.tsv`, `变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` plus screen/control (or tag/alarm/strategy) JSON |
 | `.emtp` / `.exob` | `HMI解码/HMI解码报告.md` + `00-格式说明.md`, `10-画面.tsv`, `11-文字对象.tsv`, `12-报警事件.tsv`, `13-文字库.tsv`, `08-统计.json` |
 | `.dpa` | `HMI解码报告.md`, `08-统计.json`, `10-画面.tsv`, `11-元件.tsv`, `12-状态.tsv`, `13-地址表.tsv`, `14-文字.tsv`, `15-变量映射.tsv`, `16-地址引用明细.tsv`, `17-内嵌库.tsv`, `18-二进制清单.tsv`, `19-口令与权限.tsv`, `20-图片/`, `21-控件地址体检.tsv` (read/write address format and required-address audit with passing rows), `30-宏/`, `90-全量记录.jsonl` |
+
+### Querying the semantic navigation
+
+Every decoded PLC project carries `速读.md` (read this first), `语义索引.json` and `地址索引.csv`. To inspect the context of an object, symbol, address or network, query the index and sources with the bundled scripts instead of reading whole reports:
+
+```sh
+python assets/codesys-tools/codesys_context.py <decoded dir> --object <name>   # or --symbol / --address / --task / --list
+python assets/codesys-tools/dvp_context.py <decoded dir> --network N           # or --address D670 / --list / --check
+python assets/codesys-tools/smart_context.py <decoded dir> --address <addr>    # or --network <block> --net N / --symbol / --list / --check
+```
+
+- CoDeSys: `pous/` holds readable sources only (`METHOD` and `ACTION` are restored from their own containers); raw strings that cannot be reliably restored are moved to `raw/` as evidence only. `语义索引.json` records object kinds, ownership, calls, callers, declared symbols and read/write points; `地址索引.csv` is derived from the same index.
+- Delta DVP: one line per network in `速读.md` gives section name, main actions and written/read addresses; every instruction lives in `语义索引.json`. `?name`, `?CMP(relation)` and unrecognised records remain inferred or undecided.
+- Siemens SMART: one line per block/network in `速读.md` gives actions, written/read addresses and symbol short names; both symbol names and addresses map to the same physical address, and unrecognised instructions are marked unknown rather than guessed as reads or writes. `元素记录.tsv` comes from the same instruction set as `程序.lad`; `记录.json` remains the raw record index for the analysis tools.
+- Re-decode after the project changes: old indexes expire, and re-decoding clears stale files in `pous/` and `raw/`.
 
 ## Sidebar overview
 
@@ -163,6 +193,28 @@ The smart `记录.json` is the input of the analysis tools (address usage, varia
 
 ## Editing projects
 
+**All three decoded programs can now be partially edited**: CoDeSys `.project`, Delta `.dvp` and Siemens `.smart`. Common rules:
+
+- Edits use file-level reads and writes only; no engineering software is started, closed or driven. The output must be a new file, never the original path.
+- Read the current project to confirm the target first. A passing static check or a successful decode only proves the structure is self-consistent — **it does not prove the software opens it, compiles it or behaves correctly**; a person confirms those in the visible UI.
+- Keep your own backup first, run the checks and decode the result again; everything outside the intended change stays byte-identical (or object-identical).
+
+| Decoded program | What can be partially edited now | Entry point | Verification |
+|---|---|---|---|
+| CoDeSys / LeadSysStudio `.project` | Text lines, declarations, records, task call entries, persistent variables; a new Action object; batch address comparison and sorting | skill `codesys-edit-workflow` + reference implementations in `assets/codesys-tools/` | `/codesys-verify` static check, `codesys-edit-check` container check, `codesys-libs`, `codesys-open-check` read-only open check |
+| Delta WPLSoft `.dvp` | Device comments (variable names, notes); equal-length address swaps in 5-byte program cells (same-kind registers, bits, constants) | tool `dvp-edit` + skill `delta-dvp-edit-workflow` | `check` / `/dvp-edit-check` static review; WPLSoft open/compile confirmed by a person |
+| Siemens S7-200 SMART `.smart` | Section comments; one VW variable label; series normally-closed contacts and integer constant arguments in a LAD network; a new network cloned or synthesized as a single-row rung from native templates | tool `smart-edit` + skill `smart-edit-workflow` | automatic inflate, re-parse and untouched-region check after writing; IDE open/compile confirmed by a person |
+
+### Siemens `.smart`
+
+Tool `smart-edit` (implementation under `assets/siemens-smart/`, pure file operations, no third-party dependencies):
+
+- `comment`: writes a GBK comment into the given empty section-comment slot (`slot` is the offset in the inflated body; the record header and empty length before the slot are verified, a non-empty slot is rejected; `text` is GBK-encoded and round-trip checked, or pass `gbkHex`).
+- `add-var-label`: adds one variable label (`address`, `label`) for an unnamed `VW` address; one per call, labels are limited to GBK 4 or 8 bytes; an already named address or a duplicate label is rejected. When the project has native named-VW records their attribute tail is used for cross-checking; otherwise the proven VW attribute tail is written into the first empty symbol-table placeholder.
+- `edit-network`: inside the given POU and LAD network, `insertNcContacts` turns an empty horizontal line cell at `row`/`col` (0-based) into a series normally-closed contact (symbol name or direct bit address, in the project's own encoding form; mixed forms or a missing native template are rejected); `setLiterals` changes an existing non-negative integer literal argument of an instruction box (keeping its signedness, radix and width; widening from observed native widths when out of range, rejecting when not representable). The edited network is written back as uncompiled LAD; other networks stay untouched.
+- `add-network`: appends an uncompiled network to the end of a POU. `fromNetwork` clones an existing network of the same POU; `rung` takes `{contacts:[{kind:"NO"|"NC",operand}...],coil:{kind:"SET"|"RESET",operand}}` and synthesizes a single-row series rung (1..8 contacts followed by one set or reset coil) from the input project's native contact and coil templates.
+- Scope and limits: only the observed `SH3` header, zlib body and R02.04 LAD format (POU version 8, block_version `0x000d`, network_version 1; V02.04 and V02.08 save forms observed); new file only; no editing existing symbols, no batch additions, no deleting contacts or instruction boxes, no hand-drawn multi-row parallel networks, no compiled STL generation. Success is reported only after the result is inflated again, the target content is re-parsed and untouched regions are compared byte for byte.
+
 ### `.project`
 
 CoDeSys V3.5 `.project` only: strip blank lines, change text, remove declarations, adjust task call entries, remove persistent variables in all three places. The package ships the format, the criteria and working implementations, not fixed buttons — what to change is up to the task at hand, and whether it may be changed is decided by two criteria: an object may only be touched after it can be rebuilt byte-for-byte from the parse; the result must decode back correctly. You perform the write, with your own backup first.
@@ -170,8 +222,10 @@ CoDeSys V3.5 `.project` only: strip blank lines, change text, remove declaration
 - Spec: the bundled skill `codesys-edit-workflow` (load by name) — container and record-container format, last record has no terminator, inserting text touches only the string table and the target section, deleting objects keeps `.object`/`.meta` pairs and the task call count in sync, persistent variables live in three places.
 - Reference implementation: `assets/codesys-tools/quick_edit.py` — import it and write your own edit (`read_varint` / `split_file` / `load_strings` / `parse_container` / `build_container`); `--check` only rebuilds and compares (writes nothing), `--strip-blank` is one example of an edit.
 - Text-record binary library: `assets/codesys-tools/st_edit.py` — `ProjectTextEditor(path)` reads `.object` text records by section (`object_sections`), replaces a whole section's lines with `set_section_lines`, and `save(out_path)` writes a new file after checking the old string table can be rebuilt byte-for-byte; it starts no IDE and leaves other objects, meta, configuration and cache entries untouched.
+- Adding an Action object: `assets/codesys-tools/add_action.py` — appends a real Action to an existing `PROGRAM` (an independent record container with its own GUID and a `.meta` pointing back to the parent); clones an existing action's `.meta`/`.object` structure and adds the string-table and zip entries. It creates the action object only; call statements in the parent program are written separately as needed, then decode again to confirm ownership and body.
+- Address parsing, comparison and sorting: `assets/codesys-tools/addr_compare.py`, pure standard library, importable and runnable as a CLI; the comparison key is (main number, bit number), and cross-area comparison only compares numbers without judging physical overlap.
 - Headless is read-only diagnostics: the `--noUI` script interface is only for reading diagnostics. The plugin ships no headless write tool — new objects that only the software can generate, or changes that the software itself must save, are created/saved by a person in the visible LeadSys UI; everything else is written directly in the binary format, decoded again to verify, and finally opened in the visible UI by a person.
-- Post-edit check: `/codesys-verify <edited project> [original]` (checks `structure` / `objpair` / `storefmt` / `taskcalls` / `orphans` / `persistent` / `emptyseg` / `addrspan` / `identref` / `varset` / `indent` / `fastcmp` / `zip-format`; `--list`, `--only` / `--skip`, `--extra` to extend); `codesys-edit-check` compares against the pre-edit copy for zip entry order, compression and attributes.
+- Post-edit check: `/codesys-verify <edited project> [original]` (checks `structure` / `objpair` / `storefmt` / `taskcalls` / `orphans` / `persistent` / `emptyseg` / `addrspan` / `identref` / `varset` / `indent` / `fastcmp` / `zip-format`; `--list`, `--only` / `--skip`, `--extra` to extend); `check_edit.py <project> --decoded <decoded dir> --only semantic` additionally checks the semantic index, `pous/` line numbers, calls and read/write points, `地址索引.csv` and the navigation wording. `codesys-edit-check` compares against the pre-edit copy for zip entry order, compression and attributes.
 - Sampled-value rule: encoder positions, counter values, speeds and similar quantities that may change several steps within one cycle are captured with ranges, hysteresis, latching, change detection or hardware capture, not by equality to one specific value. `fastcmp` scans ST for single-equality comparisons involving such values and reports them; a passing static check does not prove the dynamic semantics, so the sampling path still needs a human review. Rules live in the bundled skill `codesys-edit-workflow`.
 - Libraries and open check: `codesys-libs` copies the project to a temporary directory, has the editor open/close only that temporary copy headlessly, and reports the editor's "cannot open library" text; `codesys-open-check` has the editor open that temporary copy read-only and answers whether it loads — hand-built objects and cross-project copies are caught only here. The project at its original path is never handed to the headless process.
 - Editor location: these tools need a local LeadSys Studio; the path and profile come from tool arguments, `LEADSYS_STUDIO_EXE` / `LEADSYS_PROFILE`, or the install's `CODESYS\Common` directory. When it cannot be found the tool says what is missing instead of guessing.
@@ -195,23 +249,25 @@ The modification side for Delta WPLSoft `.dvp` offers two controlled actions onl
 
 ## Known limits
 
-- Editing `.project`: direct binary editing covers CoDeSys V3.5 family projects (including LeadSysStudio-saved ones) only; Delta `.dvp` has its own editing side and Siemens `.smart` is out of scope. Changing `A` values, `cfg` entries other than the record count, and `type` is unverified; never delete string-table entries (indices shift and every object breaks); leave the user/password hashes in the project root object alone.
+- Editing `.project`: direct binary editing covers CoDeSys V3.5 family projects (including LeadSysStudio-saved ones) only; Delta `.dvp` has its own editing side and Siemens `.smart` is edited through `smart-edit`. Changing `A` values, `cfg` entries other than the record count, and `type` is unverified; never delete string-table entries (indices shift and every object breaks); leave the user/password hashes in the project root object alone. `add_action.py` only adds the action object and does not edit the parent program body; write the call statements separately.
+- Editing `.smart`: only the observed `SH3` header, zlib body and R02.04 LAD networks (V02.04 / V02.08 save forms) are covered; only the four actions `comment`, `add-var-label`, `edit-network`, `add-network` are open; existing symbols cannot be edited, labels cannot be batch-added or made longer or of other data types, contacts or instruction boxes cannot be deleted, multi-row parallel networks cannot be hand-drawn, and no compiled STL is generated. A custom `rung` synthesizes only a single-row series chain of NO/NC contacts followed by one SET or RESET coil; multi-row parallel logic, timers/counters/function boxes and ordinary output coils are out of scope. Symbol-text and address-reference forms are written in the project's own encoding and never mixed; actual opening or compilation is confirmed by a person.
 - Editing `.dvp`: only the recognised program-grid and `Device Comment` structure is covered; device comments and equal-length cell swaps are the controlled actions, and no other edit is offered as a general capability. Saved variants whose line-table encoding is not recognised get no row-level edits. A passing static check does not replace opening, compiling or running the file in WPLSoft.
-- Editing `.dpa`: only existing control read/write address fields can change; no adding/deleting controls, editing macros or embedded blocks. The `dpa-decode` control-address audit flags missing or malformed read/write addresses from field format and widget-role duties; it is a static hint, and the final word is DIAScreen compiling/opening the file.
+- Editing `.dpa`: only existing control read/write address fields can change; no adding/deleting controls, editing macros or embedded blocks. The control-address audit flags missing or malformed read/write addresses from field format and widget-role duties; system action names of login/password widgets (such as `Login` or `SetUserPassword`) are listed separately as system functions and are not address errors. The audit is a static hint, and the final word is DIAScreen compiling/opening the file. A passing decode only proves the container, records and address tables are readable; it does not mean DIAScreen can compile or download the project — on a storage-related compile error, compare against a known-good backup on the same machine first instead of declaring the file corrupt.
 
 - HMI projects: `.hmismart` is a SQL Server database file; the screen / object / text attribution chain comes from joining its tables. Without a local LocalDB, decoding falls back to a binary scan that yields only object names and unattributed texts. Sibling `{{GUID}}.data` (ES2RT stream) still adds tag names, control names and binding candidates. Without tags, a FStudio project keeps control addresses only in the action table of `Bin\fshmi.bin`. MCGS decoding needs a sample to verify against.
 - Weintek EasyBuilder Pro: the `.emtp` body is compressed and encrypted, so only the compiled `.exob` of the same project can be read; the tables reflect the project **at compile time** (recompile first if the project changed). The compiled output carries only the source language, no translations. Screen membership is inferred from object-stream segments; x/y/w/h in the tables are text-box metrics, not screen coordinates.
 - Delta DIAScreen: element `Type` / `SubType` are widget type codes with no published table, so the tools judge usage from addresses and texts instead of naming them. Pictures are element bitmaps, not screen captures (assembling the full screen from element coordinates is out of scope).
 - Pin-level arguments of library call boxes (e.g. Slave / RW / Addr / Count / DataPtr of MBUS_MSG) cannot be decoded; the tools say so instead of guessing.
 - Encrypted or specially compressed projects may fail to decode; the decoder reports an error rather than a half-true result.
-- Ladder series/parallel topology is reconstructed from instruction records (validated network-by-network against official STL exports); library call regions without standard box headers are not covered.
-- Inferred instruction names are marked with `?`; undecoded names keep the raw form `??xx`.
+- Ladder series/parallel topology is reconstructed from instruction records; comparison instructions are derived from syntax and can be checked line by line against an exported STL with `smart-opcal`. Pin-level actual arguments in library call regions without standard box headers are not covered.
+- Inferred instruction names are marked with `?` and listed with their basis at the end of the report; undecoded names keep the raw form `??xx`. Unrecognised records are listed in the report ledger and never treated as confirmed instructions.
+- `.project` `raw/` holds raw-string evidence (`raw-evidence`) only and is not trusted ST source; `METHOD` and `ACTION` are child objects of their program or function block, and ownership comes from the parent reference.
 
 ## Development
 
 ```sh
 npm run check                 # syntax check
-npm run smoke                 # load the plugin and verify registrations (30 tools / 23 commands)
+npm run smoke                 # load the plugin and verify registrations (31 tools / 23 commands)
 npm run smoke -- <project>    # additionally decode one real project end-to-end
 npm run build:client          # rebundle the sidebar UI after editing view/entry.jsx
 npm run check:client          # verify view/client.js matches its source
@@ -221,21 +277,31 @@ npm pack --dry-run            # inspect package contents (node_modules and publi
 ## Structure
 
 ```
-index.js                     plugin entry: tool and command registration, format dispatch, SMART decoder
+index.js                     plugin entry: tool and command registration, format dispatch, SMART decoder, quick-read and semantic-index wiring
 hmi.js                       HMI decoding module (tools/commands/skill registration, called by index.js)
 ladder.js                    ladder rendering module (off by default, /ladder on; called by index.js)
-assets/decode-pack.mjs       decoded-output writer (indexes, tables, records)
+assets/decode-pack.mjs       decoded-output writer (indexes, tables, records; SMART element records share the 程序.lad source)
 assets/smart-lad.mjs         ladder reconstruction script (used by smart-lad)
 assets/smart-opcal.mjs       comparison-instruction syntax check script (used by smart-opcal)
 assets/smart-read-project-workflow.md  .smart/.smartlib reading methodology (skill body)
 assets/plc-decode-workflow.md decoding ground rules (skill body)
 assets/delta-dvp-workflow.md Delta DVP reading and programming aid (skill body)
+assets/siemens-smart-edit.mjs  `smart-edit` tool registration (argument checks, action dispatch, result notes)
+assets/siemens-smart/        `.smart` editing implementation: smart-comment-patch.mjs, smart-var-label-add.mjs, smart-network-edit.mjs, smart-network-add.mjs, smart-lad-codec.mjs (native LAD cell codec)
+assets/smart-edit-workflow.md  `.smart` editing spec (skill body)
 assets/smart-net-trace.mjs   network trace script (used by smart-net-trace)
 assets/codesys-tools/        CoDeSys / DVP decoding Python scripts (standard library only)
 assets/codesys-tools/check_project.py  static semantic check after decoding (used by `/codesys-check`)
-assets/codesys-tools/check_edit.py     post-edit check (records / object pairs / task calls / persistent vars / address overlaps / sampled-value equality)
+assets/codesys-tools/read_project.py    `.project` decode entry (exports readable sources and raw evidence, builds the semantic index)
+assets/codesys-tools/codesys_semantic.py  CoDeSys semantic index and address-index builder
+assets/codesys-tools/codesys_context.py   CoDeSys semantic context query (object / symbol / address / task)
+assets/codesys-tools/dvp_context.py       Delta DVP semantic context query and consistency check
+assets/codesys-tools/smart_context.py     Siemens SMART semantic context query and consistency check
+assets/codesys-tools/check_edit.py     post-edit check (records / object pairs / task calls / persistent vars / address overlaps / sampled-value equality / semantic index with `--decoded`)
 assets/codesys-tools/quick_edit.py     reference implementation for `.project` edits (parse / rebuild / strip-blank example)
 assets/codesys-tools/st_edit.py        binary text-record editing library for `.project` (replace section lines, check string table rebuild)
+assets/codesys-tools/add_action.py     add an Action object to an existing PROGRAM (clone structure, write a new file)
+assets/codesys-tools/addr_compare.py   batch PLC address parsing, comparison and sorting (importable and CLI)
 assets/codesys-tools/test_check_edit.py  regression tests for address-width rules and the sampled-value equality check
 assets/codesys-edit-workflow.md  editing spec (skill body)
 assets/dpa-edit-workflow.md  direct `.dpa` control-address editing rules (skill body)
@@ -261,7 +327,7 @@ assets/smart-ladder-auto.mjs .smart auto renderer (used by ladder-auto)
 assets/pack-ladder.mjs       pack every block of a .smart project into one text-ladder file (batch rendering)
 assets/dvp-ladder.mjs        .dvp auto renderer (used by ladder-dvp)
 assets/platform.mjs          project extension → archive platform layer
-assets/dvp-quickread.mjs     address index and quick reads used by the sidebar pane
+assets/dvp-quickread.mjs     semantic navigation builder for all three PLC formats (quick-read, semantic index and address index)
 assets/dvp-speedview.mjs     Delta instruction-sequence layout for the sidebar pane
 assets/dvp-wplview.mjs       WPLSoft instruction-table layout
 view/index.js                sidebar host routes (project list / unit body / decode on demand)

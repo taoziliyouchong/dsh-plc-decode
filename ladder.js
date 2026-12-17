@@ -265,7 +265,7 @@ export function apply(ctx, config = {}) {
       type: 'object',
       properties: {
         file: { type: 'string', description: '.smart 工程文件路径。' },
-        block: { type: 'string', description: '可选：块名（如 启停／主程序）；不填默认第一个块。' },
+        block: { type: 'string', description: '可选：块名；不填默认第一个块。' },
         net: { type: 'string', description: '可选：只画该块的第 N 个网络。' },
         outFile: { type: 'string', description: '可选：把结果写入该文件（UTF-8）。' },
         title: { type: 'string', description: '可选标题。' },

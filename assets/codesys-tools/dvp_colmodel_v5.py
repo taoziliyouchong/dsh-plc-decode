@@ -406,7 +406,7 @@ def render_branch(b, with_out=True, anb_ctx=True):
         entry = conds[:-1] if use_tail else conds
         tail = conds[-1] if use_tail else None
         split = 1 if (subs and len(entry) > 1) else 0
-        # 主链完整先出：真值里 "LD 主链条件... | 并联块(以 LD 开头) | ORB | ... | ANB"
+        # 主链完整先出：参考布局为 "LD 主链条件... | 并联块(以 LD 开头) | ORB | ... | ANB"
         for k, c in enumerate(entry):
             if c[0] == "BLK":
                 out.append(cond_text(c, "LD"))
@@ -715,7 +715,7 @@ def render_segment(seg, tail_after, after_out=False):
 
 def parse_rows(data, start):
     found = [m.start() for m in re.finditer(rb"\x12\x05\xe8\x03\x00", data)]
-    # 数据区起点随保存方式整体平移几个字节（实测有工程比 16498 多 4 字节），
+    # 数据区起点随保存方式整体平移几个字节（保存方式不同，偏移量就不同），
     # 按段头自身的对齐关系校准基准：取「相对 start 的余数」里出现最多的那个，
     # 而不是死认 (h - start) % 60 == 0——那样整个工程会被判成 0 段。
     heads = []

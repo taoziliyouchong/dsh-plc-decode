@@ -1,7 +1,7 @@
 {
   "name": "dsh-plc-decode",
-  "version": "0.4.2",
-  "description": "在 DSH 里读工控工程文件：PLC（CoDeSys、台达、西门子 SMART）与触摸屏（西门子 WinCC flexible SMART、繁易 FStudio、欧姆龙 NB、昆仑通态 MCGS、威纶通 EasyBuilder Pro、台达 DIAScreen）里的程序、画面、控件、变量与地址，读成能查的报告与表；解出来的程序还能在侧栏按块速览；改 CoDeSys `.project`、台达 `.dvp` 的设备批注与等长记录、`.dpa` 已有控件地址，也给规范、参考实现、专用工具与改后体检，并能只读验证本机 LeadSys Studio 能否打开工程。",
+  "version": "0.4.3",
+  "description": "在 DSH 里读并受控修改工控工程：把 CoDeSys、台达、西门子 S7-200 SMART 的 PLC 工程（.project/.dvp/.smart/.smartlib）与常见触摸屏工程解成可读报告、语义导航与结构化表，程序还能在侧栏按块速览；三个解码程序现在都能部分改——CoDeSys .project 可改文本、声明、记录与变量，新增 Action 对象并做地址比较体检；台达 .dvp 可改设备批注、等长替换程序格；西门子 .smart 可写段落批注、给未命名 VW 新增变量标签、改 LAD 串联触点与整数常量、克隆或按原生模板新增单行 rung 程序段；另可直改 .dpa 已有控件变量地址。规范、参考实现、专用工具与改后体检随包，全部只写新文件、原件保留，能否被软件打开或编译由人确认。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -65,7 +65,7 @@
   ],
   "scripts": {
     "smoke": "node scripts/smoke.mjs",
-    "check": "node --check index.js && node --check hmi.js && node --check ladder.js && node --check assets/decode-pack.mjs && node --check assets/hmismart-db.mjs && node --check assets/hmi-auto-decode.mjs && node --check assets/hmismart-decode.mjs && node --check assets/hmismart-diff.mjs && node --check assets/hmismart-report.mjs && node --check assets/nb-decode.mjs && node --check assets/mcgs-decode.mjs && node --check assets/ebpro-decode.mjs && node --check assets/dpa-decode.mjs && node --check assets/smart-lad.mjs && node --check assets/smart-ladder-auto.mjs && node --check assets/smart-net-trace.mjs && node --check assets/dvp-from-list.mjs && node --check assets/smart-opcal.mjs && node --check view/index.js && node --check view/scan.js && node --check view/lad.js && node --check view/tree.js && node --check assets/platform.mjs && node --check assets/dvp-quickread.mjs && node --check assets/dvp-speedview.mjs && node --check assets/dvp-wplview.mjs",
+    "check": "node --check index.js && node --check hmi.js && node --check ladder.js && node --check assets/decode-pack.mjs && node --check assets/hmismart-db.mjs && node --check assets/hmi-auto-decode.mjs && node --check assets/hmismart-decode.mjs && node --check assets/hmismart-diff.mjs && node --check assets/hmismart-report.mjs && node --check assets/nb-decode.mjs && node --check assets/mcgs-decode.mjs && node --check assets/ebpro-decode.mjs && node --check assets/dpa-decode.mjs && node --check assets/smart-lad.mjs && node --check assets/smart-ladder-auto.mjs && node --check assets/smart-net-trace.mjs && node --check assets/dvp-from-list.mjs && node --check assets/smart-opcal.mjs && node --check assets/siemens-smart-edit.mjs && node --check assets/siemens-smart/smart-comment-patch.mjs && node --check assets/siemens-smart/smart-lad-codec.mjs && node --check assets/siemens-smart/smart-network-add.mjs && node --check assets/siemens-smart/smart-network-edit.mjs && node --check assets/siemens-smart/smart-var-label-add.mjs && node --check view/index.js && node --check view/scan.js && node --check view/lad.js && node --check view/tree.js && node --check assets/platform.mjs && node --check assets/dvp-quickread.mjs && node --check assets/dvp-speedview.mjs && node --check assets/dvp-wplview.mjs",
     "build:client": "node scripts/build-client.mjs",
     "check:client": "node scripts/build-client.mjs --check"
   },

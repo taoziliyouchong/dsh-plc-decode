@@ -175,7 +175,7 @@ for (let k = 0; k < marks.length; k++) {
 }
 
 // 触点／线圈／结构指令的码不在这里推导：它们的取反（A/AN、O/ON）与槽式网络的存在方式
-// 不在操作码里，按顺序配对会串（实测主程序网络 4 整段是槽式存法）。这几类码属格式层，
+// 不在操作码里，按顺序配对会串（例如某个网络整段是槽式存法）。这几类码属格式层，
 // 读法写在技能文档里；本工具只负责「比较指令」这一类——它原先靠手抄，现在按语法算，由工具核对。
 console.log(`比较指令核对：${checked} 条（对上 ${ok}，对不上 ${bad.length}）`)
 for (const x of bad.slice(0, 20)) {
@@ -186,5 +186,4 @@ if (missing.length) {
   for (const x of missing.slice(0, 10)) console.log('  ' + JSON.stringify(x))
 }
 process.exit(bad.length ? 1 : 0)
-
 

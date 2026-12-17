@@ -32,6 +32,10 @@ import shutil
 import struct
 import sys
 import zipfile
+try:
+    import codesys_semantic
+except Exception:
+    codesys_semantic = None
 
 if __name__ == "__main__" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -161,7 +165,9 @@ def parse_record_container(payload):
             except Exception:
                 return sections, p[i:], f"bad B rec{r}"
             if i >= len(p):
-                return sections, p[i:], f"eof rec{r}"
+                # 末段最后一条记录可以没有 0x20 终止字节（方法 0x43 的第二段签名常如此）
+                recs.append((A, B))
+                break
             if p[i] == 0x20:
                 i += 1
             elif r != n - 1:
@@ -382,10 +388,15 @@ def extract(project_path, out_dir):
                 meta_map.setdefault(guid.lower(), (None, None, None))
 
     pous_dir = os.path.join(out_dir, "pous")
+    raw_dir = os.path.join(out_dir, "raw")
     # 同 extracted：工程删过对象后，旧对象的 .txt 会留在 pous 里，索引与对象表就会比实际多。
     if os.path.isdir(pous_dir):
         shutil.rmtree(pous_dir)
     os.makedirs(pous_dir, exist_ok=True)
+    if os.path.isdir(raw_dir):
+        shutil.rmtree(raw_dir)
+    os.makedirs(raw_dir, exist_ok=True)
+    index_objects = []
     obj_lines = []
     report = []
     report.append("# 工程内容报告")
@@ -425,7 +436,8 @@ def extract(project_path, out_dir):
                     if B is not None and B < len(strings):
                         tlist.append(B)
                 sec_texts.append(tlist)
-            HEADER_RE = re.compile(r"^\s*(PROGRAM|FUNCTION_BLOCK|FUNCTION|TYPE|VAR_GLOBAL)\b")
+            tval = read_varint(payload, 1)[0] if payload and payload[0] == 0x0F else 0
+            HEADER_RE = re.compile(r"^\s*(PROGRAM|FUNCTION_BLOCK|FUNCTION|TYPE|VAR_GLOBAL|METHOD|PROPERTY|ACTION)\b")
             header = [t for t in sec_texts if any(
                 HEADER_RE.match(decode(strings[i])) for i in t)]
             body = [t for t in sec_texts if t not in header]
@@ -433,7 +445,7 @@ def extract(project_path, out_dir):
             for grp in header + body:  # 声明头在前, 实现体在后
                 for cid in grp:
                     content_ids.append(cid)
-            mode = "record-container"
+            mode = "method-container" if tval == 0x43 else ("action-container" if tval == 0x42 else "record-container")
         else:
             task = parse_task_config(payload, strings)
             if task is not None:
@@ -454,7 +466,7 @@ def extract(project_path, out_dir):
                 for r in all_refs(payload, len(strings)):
                     if r < len(strings) and r not in content_ids:
                         content_ids.append(r)
-                mode = "fallback"
+                mode = "raw-evidence"
 
         # 内容文本:
         #  record-container 模式: B 引用按原序全量输出 —— CoDeSys 共享字符串表中
@@ -490,11 +502,21 @@ def extract(project_path, out_dir):
                 f.write(xml)
             lines.append(f"[XML 已导出: {os.path.basename(xml_path)}]")
 
+        safe = re.sub(r"[^\w一-鿿-]+", "_", label) or name[:8]
+        relpath = ""
         if lines:
-            safe = re.sub(r"[^\w一-鿿-]+", "_", label) or name[:8]
-            with open(os.path.join(pous_dir, safe + ".txt"), "w", encoding="utf-8") as f:
-                f.write(f"# {label}\n# GUID: {name}\n# 模式: {mode}\n")
-                f.write("\n".join(lines))
+            if mode == "raw-evidence":
+                # 原始串不是可信 ST：分流到 raw/，只作证据，不混入可读程序 pous/
+                relpath = f"raw/{safe}.txt"
+                with open(os.path.join(raw_dir, safe + ".txt"), "w", encoding="utf-8") as f:
+                    f.write(f"# {label}\n# GUID: {name}\n# 模式: raw-evidence（原始串证据，非可信ST）\n")
+                    f.write("\n".join(lines))
+            else:
+                relpath = f"pous/{safe}.txt"
+                with open(os.path.join(pous_dir, safe + ".txt"), "w", encoding="utf-8") as f:
+                    f.write(f"# {label}\n# GUID: {name}\n# 模式: {mode}\n")
+                    f.write("\n".join(lines))
+        index_objects.append({"name": label, "guid": name, "parent_guid": m_parent or None, "mode": mode, "path": relpath})
 
         report.append(f"## {label}  (`{name[:8]}`…, {mode}, {len(content_ids)} 串)")
         report.append("")
@@ -570,6 +592,13 @@ def extract(project_path, out_dir):
 
     with open(os.path.join(out_dir, "工程内容报告.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(report))
+
+    if codesys_semantic is not None:
+        try:
+            idx = codesys_semantic.build_semantic(out_dir, project_path, index_objects)
+            print(f"[4] 语义索引: {codesys_semantic.INDEX_NAME}（{len(idx['objects'])} 对象 / {len(idx['symbols'])} 符号）；地址索引.csv")
+        except Exception as e:
+            print(f"[4] 语义索引生成失败: {type(e).__name__}: {e}")
 
     print(f"[3] 导出 {len(objs)} 个对象完成 → {out_dir}")
     print(f"    对象表: 对象表.md, 报告: 工程内容报告.md, 全部字符串: 全部字符串.txt")

@@ -124,7 +124,7 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
     for (const r of byBlock.get(b)) { recLines.push(`${b}\t${++k}\t${r.instr}\t${(r.operands || []).join(';')}`); ln++ }
     ranges.push({ block: b, from: st, to: ln, n: byBlock.get(b).length })
   }
-  const recTxt = recLines.join('\n') + '\n'
+  let recTxt = recLines.join('\n') + '\n'
   fs.writeFileSync(path.join(out, '元素记录.tsv'), recTxt, 'utf8')
 
   // ── AI 件：符号地址（用户变量＋系统符号＋子程序参数，合并一张表）──
@@ -148,6 +148,23 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
     ladTxt = compactLad(execFileSync(process.execPath, [path.join(HERE, 'smart-lad.mjs'), smartPath], { encoding: 'utf8', maxBuffer: 64 << 20, timeout: 180000 }))
   } catch (e) { ladTxt = '' }
   if (ladTxt) fs.writeFileSync(path.join(out, '程序.lad'), ladTxt, 'utf8')
+  // 元素记录.tsv 与 程序.lad 同一套：从已校验的梯形图指令序列落表，不再把模板头/引脚续段当独立指令。
+  // 记录.json 仍是旧版原始索引（兄弟工具按它的字段用），两者口径不同，目录里分别标明。
+  if (ladTxt) {
+    const cleanRows = ['块\t网络\t指令\t操作数']
+    let blk = '', net = ''
+    for (const ln of ladTxt.split('\n')) {
+      const h = /^## (.+)$/.exec(ln)
+      if (h) { blk = h[1].trim(); net = ''; continue }
+      const nn = /^Network (\d+)$/.exec(ln)
+      if (nn) { net = nn[1]; continue }
+      if (!blk || !net || !ln.trim() || ln.startsWith('#')) continue
+      const m = /^(\S+)\s*(.*)$/.exec(ln.trim())
+      if (m) cleanRows.push(`${blk}\t${net}\t${m[1]}\t${m[2] || ''}`)
+    }
+    recTxt = cleanRows.join('\n') + '\n'
+    fs.writeFileSync(path.join(out, '元素记录.tsv'), recTxt, 'utf8')
+  }
 
   // ── 网络数：从 程序.lad 数 ──
   const netOf = {}
@@ -177,17 +194,17 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   }
   dir += `\n## 怎么查（按问题挑一条，别整份读文件）\n\n`
   dir += `- 某地址谁写谁读 → \`smart-ladder-elements\` addr=VD20（一批用逗号）\n`
-  dir += `- 某块某网络的梯形图 → \`ladder-auto\` block=自动 net=3\n`
-  dir += `- 某块的指令序列（串并联/边沿/比较）→ \`smart-lad\` block=自动 net=3\n`
+  dir += `- 某块某网络的梯形图 → \`ladder-auto\` block=<块名> net=<网络号>\n`
+  dir += `- 某块的指令序列（串并联/边沿/比较）→ \`smart-lad\` block=<块名> net=<网络号>\n`
   dir += `- 子程序内部结构（参数/盒链/调用点）→ \`smart-pou-structure\` pou=<块名>\n`
   dir += `- 地址规划与空闲段 → \`smart-free-space\`；地址冲突体检 → \`smart-conflict\`\n`
   dir += `- 字节级核对（排查用，出偏移）→ \`smart-net-trace\` / \`smart-box-pins\`\n`
   dir += `\n## 文件（要什么读什么）\n\n| 文件 | 大小 | 用途 | 读不读 |\n|---|---|---|---|\n`
   if (ladTxt) dir += `| 程序.lad | ${num(sizeOf('程序.lad'))} B | 按块分段的网络级逻辑 | 要逻辑时读，按 ## 块名定位 |\n`
-  dir += `| 元素记录.tsv | ${num(B(recTxt))} B | 块\\t序号\\t指令\\t操作数 | 按块 grep，不要整份读 |\n`
+  dir += `| 元素记录.tsv | ${num(B(recTxt))} B | 块\\t网络\\t指令\\t操作数（与程序.lad同一套已去重结果） | 按块 grep，不要整份读 |\n`
   dir += `| 符号地址.tsv | ${num(B(symTxt))} B | 名字↔地址（含子程序参数） | grep 名字 |\n`
   dir += `| 分析.md | ${num(B(anaTxt))} B | 信号流/空闲段/静态体检等算出来的结论 | 要结论时读 |\n`
-  dir += `| 记录.json | ${num(sizeOf('记录.json'))} B | 兄弟工具的输入（含偏移与全量记录） | AI 不读 |\n`
+  dir += `| 记录.json | ${num(sizeOf('记录.json'))} B | 旧版原始记录索引（含模板头/引脚续段，供兄弟工具按字段取；不是指令清单） | AI 不读 |\n`
   dir += `| 字符串全录.txt | ${num(sizeOf('字符串全录.txt'))} B | 工程内全部可读串 | 查关键词时才 grep |\n`
   dir += `\n梯形图不落盘，在对话里出（ladder-auto，可指定块与网络）。\n`
   fs.writeFileSync(path.join(out, '00-目录.md'), dir, 'utf8')
@@ -196,7 +213,7 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   let nav = `# ${projName || '(未命名)'} · 解码产物\n\n`
   nav += `- 源文件指纹: ${fingerprint.file} ${num(fingerprint.size)} B / ${fingerprint.mtime}（用前先核对；不一致＝已过期）\n`
   nav += `- **先读 00-目录.md**（块表＋怎么查＋文件清单）；本页只是指路，已不再写全量报告。\n`
-  nav += `- 文件：程序.lad（逻辑）／元素记录.tsv（盒实参）／符号地址.tsv（名字↔地址）／分析.md（结论）／记录.json（机器件）／字符串全录.txt（检索）\n`
+  nav += `- 文件：程序.lad（逻辑）／元素记录.tsv（与程序.lad同套的块-网络-指令-操作数表）／符号地址.tsv（名字↔地址）／分析.md（结论）／记录.json（旧版原始索引，仅供兄弟工具）／字符串全录.txt（检索）\n`
   nav += `- 梯形图不落盘，在对话里出。\n`
   fs.writeFileSync(path.join(out, '解码报告.md'), nav, 'utf8')
 

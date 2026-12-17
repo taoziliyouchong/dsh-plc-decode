@@ -383,19 +383,31 @@ const addrTop = [...addrMap.entries()].sort((a, b) => (b[1].read + b[1].write) -
 
 // 控件地址体检：在解码阶段先查DIAScreen会拒绝的读写地址。
 // ① 出现的ReadVar/WriteVar/ReadVar2/WriteVar2不得为None或空，且必须是完整地址（连接前缀@字/位地址）；
+//    口令/登录类系统功能控件的 WriteVar 是系统动作名（如 SetUserPassword、Login），不是 PLC 地址：
+//    单列为“系统功能”，不计地址错误，避免把正常工程误报成损坏；
 // ② 按元件职责要求主地址：Type2/SubType1状态指示必须有读地址；Type1/SubType3、4保持型写入按钮必须有写地址；
 //    Type6/SubType1数值输入至少有读或写地址；Type1/SubType10纯换画面键、Type10静态文字无地址正常。
 const ADDRESS_RE = /^\{[^}\r\n]+\}\d+@%?[A-Za-z]+\d+(?:\.\d+)?$/
-const auditRows = [], auditIssues = []
+// 只列有实证的系统动作；限定元件职责与写字段，避免把普通元件的拼写错误当成系统功能放行。
+const SYSTEM_ACTION_WRITES = new Map([
+  ['6/2', new Set(['SetUserPassword'])], // 口令输入/修改控件
+  ['1/7', new Set(['Login'])],           // 登录按钮
+])
+const isSystemAction = (role, field, v) => field === 'WriteVar' && !!SYSTEM_ACTION_WRITES.get(role)?.has(v)
+const auditRows = [], auditIssues = [], systemActions = []
 for (const el of elements) {
   const kv = new Map(el.rec.kv)
   const valid = v => typeof v === 'string' && v !== 'None' && ADDRESS_RE.test(v)
   for (const k of ['ReadVar', 'WriteVar', 'ReadVar2', 'WriteVar2']) {
     if (!kv.has(k)) continue
     const v = kv.get(k)
-    if (!v || v === 'None') auditIssues.push([el.screen.no, el.screen.name, el.no, `${el.type}/${el.subType}`, k, v, '地址字段为空或None'])
-    else if (!ADDRESS_RE.test(v)) auditIssues.push([el.screen.no, el.screen.name, el.no, `${el.type}/${el.subType}`, k, v, '地址格式不合法'])
-    auditRows.push([el.screen.no, el.screen.name, el.no, `${el.type}/${el.subType}`, k, v])
+    const role = `${el.type}/${el.subType}`
+    if (!v || v === 'None') { auditIssues.push([el.screen.no, el.screen.name, el.no, role, k, v, '地址字段为空或None']); continue }
+    if (!ADDRESS_RE.test(v)) {
+      if (isSystemAction(role, k, v)) { systemActions.push([el.screen.no, el.screen.name, el.no, role, k, v]); continue }
+      auditIssues.push([el.screen.no, el.screen.name, el.no, role, k, v, '地址格式不合法']); continue
+    }
+    auditRows.push([el.screen.no, el.screen.name, el.no, role, k, v])
   }
   const hasRead = valid(kv.get('ReadVar')) || valid(kv.get('ReadVar2'))
   const hasWrite = valid(kv.get('WriteVar')) || valid(kv.get('WriteVar2'))
@@ -407,11 +419,14 @@ for (const el of elements) {
 writeFileSync(join(outDir, '21-控件地址体检.tsv'), tsv([
   ['严重度', '画面序号', '画面名', '元件序号', 'Type/SubType', '字段', '值', '问题'],
   ...auditIssues.map(x => ['错误', x[0], x[1], x[2], x[3], x[4], x[5], x[6]]),
+  ...systemActions.map(x => ['系统功能', x[0], x[1], x[2], x[3], x[4], x[5], '系统功能动作名（非PLC地址），不算错误']),
   ...auditRows.map(r => ['通过', r[0], r[1], r[2], r[3], r[4], r[5], '']),
 ]), 'utf8')
 const md = [
   `# ${basename(dpaPath, extname(dpaPath))} · HMI 解码报告（台达 DIAScreen .dpa）`,
   '', `文件头: ${fileHeader}`, '',
+  '> **边界**：本报告只证明容器、记录、地址表可以解码，**不代表 DIAScreen 能编译或下载**。若 DIAScreen 报“计算记忆体失败（档案(CIN)存取错误）”或“人机SRAM记忆体不足（已使用 -1 bytes）”，不要据此判定文件损坏：请先用同一台电脑打开**已知可用的备份**做环境对照，区分工程内容与软件/环境问题。',
+  '',
   '## 规模', '',
   `- 文件 ${stat.文件大小} 字节 → 缩略图 ${stat.缩略图字节} 字节 + gzip 体；解压后 ${stat.解压后} 字节；正文 ${stat.正文字节} 字节`,
   `- 节 ${stat.节数} 个、记录 ${stat.记录数} 条、键值 ${stat.键值对数} 对、内嵌块 ${stat.内嵌块数} 个（${stat.内嵌块字节} 字节）、记录尾块 ${stat.记录尾块数} 个（${stat.记录尾块字节} 字节）`,
@@ -427,6 +442,9 @@ const md = [
   auditIssues.length
     ? `- ❌ 发现问题 ${auditIssues.length} 条：` + auditIssues.map(x => `画面${x[0]}「${x[1]}」元件${x[2]}（Type${x[3]}）${x[4]}=${x[5] || '（无）'}：${x[6]}`).join('；')
     : `- ✅ 通过：${auditRows.length} 个读写地址字段格式合法，需要主地址的元件均未缺失`,
+  ...(systemActions.length
+    ? [`- 系统功能控件 ${systemActions.length} 条（非 PLC 地址、不计错误）：` + systemActions.map(x => `画面${x[0]}「${x[1]}」元件${x[2]}（Type${x[3]}）${x[4]}=${x[5]}`).join('；')]
+    : []),
   '', '## 地址（引用次数前 20）', '', '| 地址 | 屏读 | 屏写 | 其它 |', '|---|---|---|---|',
   ...addrTop.map(([a, v]) => `| ${a} | ${v.read} | ${v.write} | ${v.other} |`),
   '', '## 产物', '',
@@ -446,5 +464,7 @@ console.log([
   `节 ${stat.节数} ｜ 记录 ${stat.记录数} ｜ 键值 ${stat.键值对数} ｜ 内嵌块 ${stat.内嵌块数} ｜ 内嵌库 ${stat.内嵌库.join(',') || '无'}`,
   `头部残留 ${stat.头部残留字节} 字节 ｜ 图片库覆盖 ${pictureCover.join(',')}`,
   auditIssues.length ? `地址体检 ❌ ${auditIssues.length} 条：${auditIssues.map(x => `画面${x[0]}元件${x[2]} ${x[4]}=${x[5] || '（无）'}（${x[6]}）`).join('；')}` : `地址体检 ✅ ${auditRows.length} 个读写地址字段通过`,
+  systemActions.length ? `系统功能控件 ${systemActions.length} 条（非PLC地址，不计错误）：${systemActions.map(x => `画面${x[0]}元件${x[2]} ${x[4]}=${x[5]}`).join('；')}` : '',
+  '边界：解码通过只证明容器/记录可读，不代表 DIAScreen 能编译或下载；编译报 CIN/SRAM 错请先用已知可用备份做环境对照。',
   `产物目录: ${outDir}`,
-].join('\n'))
+].filter(Boolean).join('\n'))

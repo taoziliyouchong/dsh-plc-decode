@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 
 import { apply, inject, name as pluginName } from '../index.js'
 
-const EXPECTED_TOOLS = 30
+const EXPECTED_TOOLS = 31
 const EXPECTED_COMMANDS = 23
 
 let failed = 0
@@ -119,8 +119,8 @@ function checkRegistrations() {
     const schema = tool.parameters
     if (!schema || schema.type !== 'object' || typeof schema.properties !== 'object') fail(`工具 ${toolName} 参数 schema 不合法`)
   }
-  // 改程序五个工具必须全在：规范搬了、工具没注册等于白搬。
-  const EDIT_TOOLS = ['codesys-edit-check', 'codesys-libs', 'codesys-open-check', 'dpa-edit', 'dvp-edit']
+  // 改程序六个工具必须全在：规范搬了、工具没注册等于白搬。
+  const EDIT_TOOLS = ['codesys-edit-check', 'codesys-libs', 'codesys-open-check', 'dpa-edit', 'dvp-edit', 'smart-edit']
   for (const name of EDIT_TOOLS) {
     if (!tools.has(name)) fail(`缺改程序工具 ${name}`)
   }

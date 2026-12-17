@@ -1080,8 +1080,9 @@ def check_fast_compare(ctx, fails, notes):
 def check_zip_format(ctx, fails, notes):
     """改工程文件时最容易踩的坑：重写 zip 时改变了容器写法。
 
-    实测：原工程 124 条全部标 deflate（压缩后并不比原文小，属正常）；把条目改成 stored、
-    或换压缩级别重写后，IDE 打开会在反序列化时断言失败（BinaryWriter/ActiveSerializ…）。
+    重写 zip 时若把条目改成 stored 或换压缩级别，压缩方式与条目属性随之改变，IDE 打开
+    可能在反序列化时断言失败（BinaryWriter/ActiveSerializ…）。即使某条压缩后并不比原文
+    小，也沿用原压缩方式。
     判据：重写时逐条沿用基线的 compress_type、flag_bits、external_attr 与 extra；
     最省事的做法是「读出原条目 ZipInfo → 只换字节 → writestr 原样写回」，不重建 ZipInfo。
     """
@@ -1147,6 +1148,91 @@ def load_extra(path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
+@check('semantic', '解码产物语义索引：对象/行号/调用与called_by/符号读写点/地址索引/00-索引口径一致（需要 --decoded）')
+def check_semantic_index(ctx, fails, notes):
+    decoded = getattr(ctx, 'decoded', None)
+    if not decoded:
+        return
+    idx_path = os.path.join(decoded, '语义索引.json')
+    if not os.path.isfile(idx_path):
+        fails.append('语义索引：解码目录缺少 语义索引.json（旧产物请重新解码）')
+        return
+    try:
+        idx = json.load(open(idx_path, encoding='utf-8'))
+    except Exception as e:
+        fails.append('语义索引：JSON 读不了：%s' % e)
+        return
+    objs = idx.get('objects') or []
+    by_guid = {o.get('guid'): o for o in objs}
+    if not objs:
+        fails.append('语义索引：没有对象')
+    problems = []
+    for o in objs:
+        rel = o.get('file') or ''
+        mode = o.get('mode')
+        if mode == 'raw-evidence':
+            if not rel.startswith('raw/'):
+                problems.append('%s 原始串未分流到 raw/' % o.get('name'))
+            p = os.path.join(decoded, rel)
+            if rel and not os.path.isfile(p):
+                problems.append('%s 原始串文件不存在' % o.get('name'))
+            continue
+        if not rel.startswith('pous/'):
+            problems.append('%s 可信源码不在 pous/' % o.get('name'))
+            continue
+        p = os.path.join(decoded, rel)
+        if not os.path.isfile(p):
+            problems.append('%s 源码文件不存在：%s' % (o.get('name'), rel))
+            continue
+        actual = len(open(p, 'r', encoding='utf-8-sig').read().splitlines())
+        if actual != o.get('lines'):
+            problems.append('%s 行数不一致：索引%s 实际%s' % (o.get('name'), o.get('lines'), actual))
+        for c in o.get('calls', []):
+            if not (1 <= int(c.get('line', 0)) <= actual):
+                problems.append('%s 调用 %s 行号越界' % (o.get('name'), c.get('name')))
+            if c.get('scope') == 'project' and c.get('target_guid') not in by_guid:
+                problems.append('%s 调用目标不存在：%s' % (o.get('name'), c.get('target_name')))
+        for caller in o.get('called_by', []):
+            cs = [x for x in objs if x.get('name') == caller]
+            if not cs or not any(any(c.get('target_guid') == o.get('guid') for c in x.get('calls', [])) for x in cs):
+                problems.append('%s called_by %s 无对应调用点' % (o.get('name'), caller))
+    # 符号读写点必须落在存在的对象和行号内
+    for s in idx.get('symbols', []):
+        for role in ('reads', 'writes'):
+            for r in s.get(role, []):
+                o = next((x for x in objs if x.get('name') == r.get('object')), None)
+                if o is None or o.get('mode') == 'raw-evidence':
+                    problems.append('符号 %s 的读写点指向不存在或原始串对象：%s' % (s.get('name'), r.get('object')))
+                elif not (1 <= int(r.get('line', 0)) <= int(o.get('lines') or 0)):
+                    problems.append('符号 %s 在 %s 的行号越界' % (s.get('name'), r.get('object')))
+    # 地址索引必须与索引同源：带地址的声明符号都应出现
+    csv_path = os.path.join(decoded, '地址索引.csv')
+    if not os.path.isfile(csv_path):
+        problems.append('缺少 地址索引.csv')
+    else:
+        import csv as _csv
+        rows = list(_csv.DictReader(open(csv_path, encoding='utf-8-sig', newline='')))
+        names = set((r.get('地址', ''), r.get('名称', '')) for r in rows)
+        for s in idx.get('symbols', []):
+            if s.get('address') and (s['address'], s.get('name')) not in names:
+                problems.append('地址索引漏了 %s %s' % (s['address'], s.get('name')))
+        if len(rows) < sum(1 for s in idx.get('symbols', []) if s.get('address')):
+            problems.append('地址索引行数少于带地址符号数')
+    # 索引文案与产物一致
+    for fn in ('00-索引.md', '速读.md'):
+        p = os.path.join(decoded, fn)
+        if os.path.isfile(p):
+            txt = open(p, encoding='utf-8').read()
+            if fn == '00-索引.md' and '每网络（块）一行，条件｜动作｜读写地址' in txt:
+                problems.append('00-索引.md 仍是旧速读口径')
+            if fn == '速读.md' and '语义导航' not in txt:
+                problems.append('速读.md 不是语义导航版本')
+    fails.extend('语义索引：' + x for x in problems[:20])
+    if len(problems) > 20:
+        fails.append('语义索引：…还有%d项' % (len(problems) - 20))
+    notes.append('语义索引：%d对象（可读%d、原始串%d），%d符号；%s'
+                 % (len(objs), sum(1 for o in objs if o.get('mode') != 'raw-evidence'), sum(1 for o in objs if o.get('mode') == 'raw-evidence'), len(idx.get('symbols', [])), '一致' if not problems else '有%d处问题' % len(problems)))
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1156,6 +1242,7 @@ def main():
     ap.add_argument('--only', default=None, help='只跑这些检查项（逗号分隔）')
     ap.add_argument('--skip', default=None, help='跳过这些检查项（逗号分隔）')
     ap.add_argument('--extra', default=None, help='额外的检查文件')
+    ap.add_argument('--decoded', default=None, help='已解码产物目录：核对语义索引、pous行号、调用/读写点、地址索引与00-索引口径')
     ap.add_argument('--list', action='store_true', help='列出所有检查项')
     a = ap.parse_args()
 
@@ -1184,6 +1271,7 @@ def main():
             return 1
 
     ctx = Ctx(a.proj, load(a.proj), a.orig, a.baseline)
+    ctx.decoded = a.decoded
     for cid, desc, fn in CHECKS:
         if only is not None and cid not in only:
             continue

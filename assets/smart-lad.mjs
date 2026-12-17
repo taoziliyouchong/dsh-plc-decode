@@ -1,6 +1,6 @@
 // smart-lad.mjs —— 从 S7-200 SMART .smart 直接还原每个块的「LAD 指令序列」（= 串/并联结构），不依赖软件导出 STL
 //
-// 原理（2026-09-18 破解，用导出的 .awl 逐网络回归验证 16/16）：
+// 原理（结构按格式解析，并用导出的 .awl 做网络级核对）：
 //   · 每个元件记录 = [u32 序号][u16 操作码][9B 头][9B 实例][载荷]；序号 = 该指令在网络里的位次
 //   · 结构指令（LPS/LRD/LPP/EU/ED）单独成记录：[u32 序号][1B 操作码][02 01 01 00 00]
 //   · 比较指令的第二个操作数（常数）紧跟其后：[01 02 <len> 01][u32 值]
@@ -9,7 +9,9 @@
 import fs from 'node:fs'
 import zlib from 'node:zlib'
 
-const AREA = { 1: 'I', 2: 'Q', 0x10: 'V', 0x20: 'M', 0x40: 'T', 0x80: 'C', 0x200: 'SM', 0x2000: 'L' }
+// 0x100 = HC（高速计数器当前值，只读双字，如 HC0）。
+// 0x1000 = AC（累加器 AC0–AC3，库调用与双字指针会用到）。
+const AREA = { 1: 'I', 2: 'Q', 0x10: 'V', 0x20: 'M', 0x40: 'T', 0x80: 'C', 0x100: 'HC', 0x200: 'SM', 0x1000: 'AC', 0x2000: 'L' }
 const TY = { 1: 'bit', 2: 'byte', 4: 'word', 8: 'dword' }
 // 操作码表：只放「元素类型」这一层（触点／线圈／盒）。比较指令不查表，按语法算（见 cmpName）。
 const OPID = {
@@ -66,20 +68,22 @@ for (let i = 0; i < d.length - 24; i++) {
   }
 }
 
-// 地址 → 符号名（反查）：程序行里的地址直接带出符号名，读程序不必回查符号表。
+// 地址 → 符号名（反查）：程序行里的地址直接带出中文名，AI 读程序不必回查符号表。
 // 同一地址有多个别名时取先出现的那个。
 const nameOfAddr = new Map()
 for (const [n, a] of sym) if (!nameOfAddr.has(a)) nameOfAddr.set(a, n)
 
 function addrOf(t, area, v) {
   const a = AREA[area]
+  if (a === 'HC') return 'HC' + v
+  if (a === 'AC') return 'AC' + v
   if (t === 1) return (area === 0x40 || area === 0x80) ? a + v : a + (v >> 3) + '.' + (v & 7)
   return a + ({ 2: 'B', 4: 'W', 8: 'D' })[t] + v
 }
-function operand(p) {                       // p = 元素头；返回 {name, form, negated?}
-  const q = p + 18
-  if (d[q] === 2 && d[q + 1] === 0 && TY[d[q + 2]] && AREA[d.readUInt32LE(q + 3)]) {
-    return addrOf(d[q + 2], d.readUInt32LE(q + 3), d.readUInt32LE(q + 7))
+function operand(p, q = p + 18) {           // p = 元素头（或盒尾起点）；q = 操作数记录起点
+  if (d[q] === 2 && [0, 1, 2].includes(d[q + 1]) && TY[d[q + 2]] && AREA[d.readUInt32LE(q + 3)]) {
+    const prefix = d[q + 1] === 1 ? '&' : d[q + 1] === 2 ? '*' : ''
+    return prefix + addrOf(d[q + 2], d.readUInt32LE(q + 3), d.readUInt32LE(q + 7))
   }
   if (d[q] === 1 && d[q + 1] === 0 && d[q + 2] === 1 && d[q + 3] === 0) {
     const l = d[q + 4]
@@ -87,14 +91,36 @@ function operand(p) {                       // p = 元素头；返回 {name, for
   }
   return null
 }
-function constAfter(p, limit = 0x40) {      // 比较指令的第二个操作数（常数）或地址（跳过它自己的第一个操作数）
-  for (let q = p + 18 + 11; q < Math.min(p + 18 + limit, d.length - 10); q++) {
-    if (d[q] === 1 && d[q + 1] === 2 && d[q + 3] === 1) {
-      const v = d.readUInt32LE(q + 4)
-      if (v < 100000000) return (d[q + 2] === 4 ? (v | 0) : v).toString()
+
+/** 一条操作数/常数/符号记录解成可读文字；不是操作数记录返回 null。
+ *  · 地址/指针：`02 00|01 <type> <area:4LE> <addr:4LE>`（11 字节）
+ *  · 常数：`01 <tag 01|02|04> <type 01|02|04|08> 01 <u32LE>`（9 字节）
+ *  · 符号操作数：`01 00 <01|02> 00 <len> <GBK/ASCII 名>`（5+len 字节）
+ *  比较触点与双操作数元件的第二操作数固定在记录头 +43；盒尾从第 20 字节起按顺序罗列。
+ *  旧实现用 constAfter 从 +29 起盲扫 0x40 字节，会把下一条线圈/触点的操作数误当成第二操作数；
+ *  且只认 `01 02` 常数，漏掉 `01 01`/`01 04` 两种立即数与全部符号操作数。
+ *  现按记录位置解，不再跨记录取数。 */
+function valueOperandAt(q) {
+  if (q < 0 || q + 11 > d.length) return null
+  if (d[q] === 2 && [0, 1, 2].includes(d[q + 1]) && TY[d[q + 2]]) {
+    const area = d.readUInt32LE(q + 3)
+    if (AREA[area] !== undefined) {
+      const prefix = d[q + 1] === 1 ? '&' : d[q + 1] === 2 ? '*' : ''
+      return { text: prefix + addrOf(d[q + 2], area, d.readUInt32LE(q + 7)), len: 11, kind: d[q + 1] === 1 ? 'ptr' : d[q + 1] === 2 ? 'deref' : 'addr' }
     }
-    if (d[q] === 2 && d[q + 1] === 0 && TY[d[q + 2]] && AREA[d.readUInt32LE(q + 3)]) {
-      return addrOf(d[q + 2], d.readUInt32LE(q + 3), d.readUInt32LE(q + 7))
+  }
+  if (d[q] === 1 && [1, 2, 4].includes(d[q + 1]) && [1, 2, 4, 8].includes(d[q + 2]) && d[q + 3] === 1) {
+    const v = d.readUInt32LE(q + 4)
+    return { text: String(v), len: 9, kind: 'const' }
+  }
+  if (d[q] === 1 && d[q + 1] === 0 && [1, 2].includes(d[q + 2]) && d[q + 3] === 0) {
+    const len = d[q + 4]
+    if (len > 0 && len < 60 && q + 5 + len <= d.length) {
+      const raw = d.subarray(q + 5, q + 5 + len)
+      if ([...raw].every(b => b === 0 || (b >= 0x20 && b < 0x7f) || b >= 0x81)) {
+        const name = gbk.decode(raw).replace(/\0+$/, '')
+        if (name && !/[\x00-\x1f\x7f]/.test(name)) return { text: '"' + name + '"', len: 5 + len, kind: 'sym' }
+      }
     }
   }
   return null
@@ -105,8 +131,11 @@ function constAfter(p, limit = 0x40) {      // 比较指令的第二个操作数
  *   01 01 00 00 00 <位次 1B> 02 03 01 <模板ID> 01 <模板ID> 01 00 02 00 03 00 <盒名 ASCII\0>
  *   盒名固定从 p+18 起；模板 ID 段（p+9..p+17，两个 ID 相同）用来把真盒与「引脚名续段」(EN/IN1/PT…)
  *   区分开——续段没有这一段，只有引脚名。
- * 实参：窗口内 02 00 <type> <area:4LE> <addr:4LE> = 地址、01 02|01 <len> 01 <u32> = 常数，
- *   按出现顺序即为该盒的实参序列（IN → OUT）。
+ * 实参：模板头之后（本格式固定 p+176）是实例尾，前 20 字节为实例头，随后按顺序罗列实参：
+ *   地址/指针 02 00|01 <type> <area> <addr>、常数 01 01|02|04 <type> 01 <u32>、
+ *   符号操作数 01 00 01|02 00 <len> <名>（符号名或形参名）。
+ *   旧实现从模板头一路盲扫，漏了 01 04 立即数、类型 08 与符号操作数，导致部分盒实参残缺。
+ *   现按实例尾顺序解，不再把引脚表/模板串当实参。
  */
 function boxAt(p) {
   if (!(d[p] === 1 && d[p + 1] === 1 && d[p + 2] === 0 && d[p + 3] === 0 && d[p + 4] === 0 && d[p + 7] === 3 && d[p + 8] === 1)) return null
@@ -120,14 +149,15 @@ function boxAt(p) {
     if (isRec || (d[r] === 0xe9 && d[r + 1] === 3 && d[r + 3] === 1 && d[r + 5] === 2)) { end = r; break }
     end = r
   }
+  let base = -1
+  for (let r = p + 160; r < Math.min(p + 200, end - 6); r++) {
+    if (d[r] === 1 && d[r + 1] === 1 && d[r + 2] >= 1 && d[r + 2] <= 8 && d[r + 3] === 0 && d[r + 4] === 0xff && d[r + 5] === 0xff) { base = r; break }
+  }
   const args = []
-  for (let i = p + 9; i + 11 <= end; i++) {
-    if (d[i] === 2 && d[i + 1] === 0 && TY[d[i + 2]] && AREA[d.readUInt32LE(i + 3)]) {
-      args.push(addrOf(d[i + 2], d.readUInt32LE(i + 3), d.readUInt32LE(i + 7))); i += 10; continue
-    }
-    if (d[i] === 1 && (d[i + 1] === 2 || d[i + 1] === 1) && [1, 2, 4, 8].includes(d[i + 2]) && d[i + 3] === 1) {
-      const v = d.readUInt32LE(i + 4)
-      if (v < 100000000) { args.push(String(v)); i += 6 }
+  if (base > 0) {
+    for (let i = base + 20; i + 9 <= end;) {
+      const t = valueOperandAt(i)
+      if (t) { args.push(t.text); i += t.len } else i++
     }
   }
   // 盒内引脚名：ASCII 标记 token；只收 BOX_PINS 里的名字（盒名本身不在表内）
@@ -230,17 +260,17 @@ function extract(A, B) {
         // 比较段里算不出名字的（越界/语法不符）：按 opcode 原样输出，绝不静默丢弃
         if (!ins && opid >= 570 && opid <= 623) ins = '?op' + opid
         if (ins) {
-          let extra = ''
-          if (/^\/?\?op/.test(ins) || (/[<>=]/.test(ins) && !/^(S|R|=)$/.test(ins))) {
-            const c = constAfter(p); if (c !== null) extra = ', ' + c
-            // 比较触点的关系符按语法算（cmpName）；语法是否成立由 smart-opcal 拿导出 STL 逐条核对，
-            // 对不上时以软件为准。把原始 opcode 一并输出，定位时拿这个号。
-            extra += ` [op ${opid}]`
-          } else if (/^MOV/.test(ins)) {
-            // 传送类元件的第二操作数（OUT）紧跟第一个操作数之后，此前只输出 IN
-            const c = constAfter(p); if (c !== null) extra = ', ' + c
+          // 比较触点（570–623）与部分双操作数指令（730、781、855）的第二操作数固定在本记录头 +43：
+          // 地址（VW/VD/LD/C/…）、常数（01 01|02|04 型，含 DWORD 大常数）或符号操作数。
+          // 只在本记录内取，绝不跨到下一条线圈/触点的操作数。
+          let arg = arg0
+          if ((opid >= 570 && opid <= 623) || opid === 730 || opid === 781 || opid === 855) {
+            const second = valueOperandAt(p + 43)
+            if (second) arg += ', ' + second.text
           }
-          recs.push({ p, idx, ins, arg: arg0 + extra })
+          // 比较触点行尾保留原始 opcode：关系符按语法算，用 smart-opcal 拿导出 STL 核对时按这个号定位。
+          if (/^\/?\?op/.test(ins) || (/[<>=]/.test(ins) && !/^(S|R|=)$/.test(ins))) arg += ` [op ${opid}]`
+          recs.push({ p, idx, ins, arg })
           continue
         }
       }
@@ -298,7 +328,7 @@ function findBlocks() {
 const blocks = findBlocks()
 if (!blocks.length) { console.log('（未识别到块标记）'); process.exit(0) }
 /** 程序行格式：地址后带〔符号名〕；盒按引脚配对；实参数量与引脚数不符时只列引脚名，不错配。 */
-const fmtArg = (s) => String(s || '').replace(/\b([IQVMTCSML]{1,2}\d+(?:\.\d+)?)\b/g, (m) => (nameOfAddr.has(m) ? `${m}〔${nameOfAddr.get(m)}〕` : m))
+const fmtArg = (s) => String(s || '').replace(/\b(HC\d+|[IQVMTCSML]{1,2}\d+(?:\.\d+)?)\b/g, (m) => (nameOfAddr.has(m) ? `${m}〔${nameOfAddr.get(m)}〕` : m))
 const fmtRec = (r) => {
   const a = fmtArg(r.arg)
   return `${r.ins.padEnd(6)} ${a}`.trimEnd()

@@ -7,7 +7,7 @@
  * 只做压缩与索引，不解释语义、不猜业务名；名称全部取自工程自己的设备注释。
  * 原始 解码报告.md 与 程序速览.md 不动，作为逐条核对时的证据。
  */
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -228,7 +228,7 @@ function mdCell(value) {
  * @param {string} projectPath - 工程文件路径（标题用）。
  * @returns {{ ok: boolean, text: string }} 结果。
  */
-export function buildQuickRead(netsText, notesText, outDir, projectPath) {
+function legacyBuildQuickRead(netsText, notesText, outDir, projectPath) {
   const blocks = parseNets(netsText)
   if (blocks.length === 0) return { ok: false, text: '网络明细为空，速读层没生成' }
   const notes = parseNotes(notesText)
@@ -295,6 +295,122 @@ export function buildQuickRead(netsText, notesText, outDir, projectPath) {
   writeFileSync(join(outDir, QUICKREAD_NAME), `${lines.join('\n')}\n`, 'utf8')
   writeFileSync(join(outDir, ADDRESS_INDEX_NAME), `\ufeff${csv.join('\r\n')}\r\n`, 'utf8')
   return { ok: true, text: `速读: ${join(outDir, QUICKREAD_NAME)}\n地址索引: ${join(outDir, ADDRESS_INDEX_NAME)}` }
+}
+
+/**
+ * 台达 DVP 语义导航：从同一份网络明细/注释生成 语义索引.json，再派生 速读.md 与 地址索引.csv。
+ * 每个网络仍是一行定位；不再把整段指令表塞进速读单元格，原文按需用 dvp_context.py 或报告查。
+ */
+export function buildQuickRead(netsText, notesText, outDir, projectPath) {
+  const blocks = parseNets(netsText)
+  if (blocks.length === 0) return { ok: false, text: '网络明细为空，速读层没生成' }
+  const notes = parseNotes(notesText)
+  const rows = blocks.map(block => readBlock(block, notes))
+  const titleMap = new Map()
+  try {
+    for (const ln of readFileSync(join(outDir, '段名.tsv'), 'utf8').split(/\r?\n/)) {
+      const m = /^\s*(\d+)\s*\t\s*(.+?)\s*$/.exec(ln)
+      if (m) titleMap.set(Number(m[1]), m[2])
+    }
+  } catch (_noTitles) { /* 段名表可选 */ }
+  // 原始指令表里的基础触点/栈操作不进“主要动作”，其余指令名按出现次数进摘要
+  const BASIC = new Set(['LD', 'LDI', 'AND', 'ANI', 'OR', 'ORI', 'ANB', 'ORB', 'OUT', 'MPS', 'MRD', 'MPP', 'NOP', 'END'])
+  const networks = []
+  const symbols = new Map()
+  for (let bi = 0; bi < blocks.length; bi += 1) {
+    const block = blocks[bi]
+    const row = rows[bi]
+    const ops = new Map()
+    const insts = []
+    for (let ii = 0; ii < block.instructions.length; ii += 1) {
+      const text = block.instructions[ii]
+      const op = text.trim().split(/\s+/)[0]
+      if (!BASIC.has(op)) ops.set(op, (ops.get(op) || 0) + 1)
+      const target = writeTargets(text)
+      const rangeAddrs = new Set(target.ranges.flatMap(r => r.split('..')))
+      const writes = [...new Set([...target.writes, ...rangeAddrs])].sort(compareAddress)
+      const reads = addressesIn(text).filter(a => !target.writes.has(a) && !rangeAddrs.has(a))
+      const ref = { net: block.net, index: ii + 1 }
+      for (const a of writes) {
+        if (!symbols.has(a)) symbols.set(a, { name: a, address: a, type: a[0], comment: notes.get(a) || '', writes: [], reads: [] })
+        symbols.get(a).writes.push(ref)
+      }
+      for (const a of rangeAddrs) {
+        if (!symbols.has(a)) symbols.set(a, { name: a, address: a, type: a[0], comment: notes.get(a) || '', writes: [], reads: [] })
+        symbols.get(a).writes.push(ref)
+      }
+      for (const a of addressesIn(text)) {
+        if (target.writes.has(a) || rangeAddrs.has(a)) continue
+        if (!symbols.has(a)) symbols.set(a, { name: a, address: a, type: a[0], comment: notes.get(a) || '', writes: [], reads: [] })
+        symbols.get(a).reads.push(ref)
+      }
+      insts.push({ index: ii + 1, text, op, writes, reads, ranges: target.ranges })
+    }
+    const mnemonics = [...ops.entries()].map(([op, n]) => n > 1 ? `${op}×${n}` : op).join(' ')
+    // 动作摘要保留真正改变数据/状态的指令家族；纯触点为空的写“触点逻辑/输出”
+    const action = mnemonics || ([...new Set(block.instructions.map(t => t.trim().split(/\s+/)[0]).filter(o => ['OUT', 'SET', 'RST'].includes(o)))].join(' ') || '触点逻辑')
+    const title = titleMap.get(block.net) || row.title
+    networks.push({ net: block.net, title, actions: action, instructions: insts, writes: row.writeList, reads: row.readList, ranges: row.ranges })
+  }
+  // 同一符号同一指令去重（区间写的起止地址可能同时出现在写集合）
+  const syms = [...symbols.values()].sort((a, b) => compareAddress(a.address, b.address))
+  for (const s of syms) {
+    for (const role of ['writes', 'reads']) {
+      const seen = new Set()
+      s[role] = s[role].filter(r => { const k = `${r.net}#${r.index}`; if (seen.has(k)) return false; seen.add(k); return true }).sort((a, b) => a.net - b.net || a.index - b.index)
+    }
+  }
+  let rawUnknown = ''
+  try {
+    const rep = readFileSync(join(outDir, '解码报告.md'), 'utf8')
+    const m = /未识别记录[\s\S]*?共\s*(\d+)\s*条/.exec(rep)
+    if (m) rawUnknown = m[1]
+  } catch (_noReport) { /* 报告可缺席 */ }
+  const idx = { schema: 1, plc: 'delta-dvp', project: basename(projectPath), networks, symbols: syms, notesCount: notes.size, unrecognizedRecords: rawUnknown === '' ? null : Number(rawUnknown) }
+  writeFileSync(join(outDir, '语义索引.json'), `${JSON.stringify(idx, null, 2)}\n`, 'utf8')
+  const total = blocks.reduce((n, b) => n + b.instructions.length, 0)
+  const labelOf = (addr) => { const s = symbols.get(addr); return s && s.comment ? `${addr}(${shortName(s.comment)})` : addr }
+  const listCell = (list) => { const shown = list.slice(0, 8).map(labelOf).join('、'); return (shown || '-') + (list.length > 8 ? ` …共${list.length}` : '') }
+  const md = [
+    `# ${basename(projectPath)} 速读（台达DVP语义导航）`, '',
+    `- 范围：${blocks.length} 个网络 / ${total} 条指令；设备注释 ${notes.size} 条。${rawUnknown === '' ? '' : `解码报告另记未识别记录 ${rawUnknown} 条。`}`,
+    '- **AI 先读 速读.md**：每网络一行给段名、主要动作、写/读地址；写有设备注释的地址会带短名。',
+    '- 要看某段原文：`dvp_context.py <解码目录> --network N`；查谁读写某地址：`--address D670`；设备注释/未决推断回 `解码报告.md`。',
+    '- `语义索引.json` 是同一份结构化索引（逐条指令、读写、引用），`地址索引.csv` 由它派生；`程序速览.md` 是右侧栏文字梯形图，不作AI入口。', '',
+    '| 网络 | 段名/短题 | 主要动作 | 写 | 读 |', '|---:|---|---|---|---|',
+  ]
+  for (const n of networks) md.push(`| ${n.net} | ${mdCell(n.title)} | ${mdCell(n.actions)} | ${mdCell(listCell(n.writes))} | ${mdCell(listCell(n.reads))} |`)
+  md.push('', '## 读法边界', '', '- 读写按指令操作数判定：写目标在写列，其余地址出现为读；区间传送只列起止地址。`?名`、`?CMP(关系)`及未识别记录是推断/未决，不能当已确认指令。原文与段号以 `解码报告.md` 和 `dvp_context.py` 返回的指令为准。', '')
+  writeFileSync(join(outDir, QUICKREAD_NAME), `${md.join('\n')}\n`, 'utf8')
+  const refsCell = (arr) => { const v = arr.map(r => `段${r.net}#${r.index}`); return v.length > 10 ? `${v.slice(0, 10).join(' ')} 等${v.length}处` : v.join(' ') }
+  const csv = ['地址,名称,类型,读写,写于,读于,涉及单元,备注']
+  for (const s of syms) {
+    const role = s.writes.length && s.reads.length ? 'RW' : s.writes.length ? 'W' : s.reads.length ? 'R' : '?'
+    const nets = [...new Set([...s.writes, ...s.reads].map(r => r.net))].sort((a, b) => a - b).join(' ')
+    csv.push([s.address, s.comment || '-', s.type, role, refsCell(s.writes), refsCell(s.reads), nets, '写于/读于＝段号#该段第几条指令'].map(csvCell).join(','))
+  }
+  writeFileSync(join(outDir, ADDRESS_INDEX_NAME), `\ufeff${csv.join('\r\n')}\r\n`, 'utf8')
+  const idxPath = join(outDir, '00-索引.md')
+  if (existsSync(idxPath)) {
+    let txt = readFileSync(idxPath, 'utf8')
+    const block = ['## 文件', '',
+      '| 文件 | 读者 | 说明 |', '|---|---|---|',
+      '| 速读.md | AI | 语义导航：每网络一行给段名、主要动作、写/读地址 |',
+      '| 语义索引.json | AI／查询工具 | 单一结构化索引：逐条指令、写读、符号注释与引用 |',
+      '| 地址索引.csv | AI／人 | 地址→类型、注释名、读写点（段号#该段第几条指令） |',
+      '| 解码报告.md | 核对 | 原始反汇编、设备注释、推断对照与未识别记录 |',
+      '| 程序速览.md | 人（右侧栏） | 文字梯形图阅读件，不重复作为AI入口 |', '',
+      '## 怎么查（按问题挑一条，别整份读文件）', '',
+      '- 某地址谁写谁读 → `python dvp_context.py <解码目录> --address D670`（或 --symbol D670）；先读速读.md定位网络。',
+      '- 某网络逐条原文 → `dvp_context.py <解码目录> --network N`，或 `ladder-dvp` from/to 取梯形图。',
+      '- 设备注释/未识别记录/推断可信度 → 只查 `解码报告.md` 对应小节；`?名`是推断，未识别记录不等同已支持指令。', '',
+      '## 读法', '',
+      '- **AI 先读 速读.md**：按网络定位段名、主要动作与写读地址；再按需用 `dvp_context.py` 取一段或一个地址的上下文。',
+      '- `程序速览.md`、原始报告不作默认通读；地址索引与速读由同一份 `语义索引.json` 派生。工程改动后重新解码，旧索引即过期。', '', ''].join('\n')
+    if (/## 文件[\s\S]*?(?=## 网络定位)/.test(txt)) txt = txt.replace(/## 文件[\s\S]*?(?=## 网络定位)/, block)
+    writeFileSync(idxPath, txt, 'utf8')
+  }
+  return { ok: true, text: `速读: ${join(outDir, QUICKREAD_NAME)}\n语义索引: ${join(outDir, '语义索引.json')}\n地址索引: ${join(outDir, ADDRESS_INDEX_NAME)}` }
 }
 
 /**
@@ -463,7 +579,7 @@ function classifySmartLine(line, touch) {
  * @param {string} projectPath - 工程文件路径（标题用）。
  * @returns {{ ok: boolean, text: string }} 结果。
  */
-export function buildSmartQuickRead(outDir, projectPath) {
+function legacyBuildSmartQuickRead(outDir, projectPath) {
   const symbols = parseSymbolTsv(readText(join(outDir, '符号地址.tsv')))
   const lad = readText(join(outDir, '程序.lad'))
 
@@ -578,6 +694,209 @@ export function buildSmartQuickRead(outDir, projectPath) {
 }
 
 /**
+ * 西门子 S7-200 SMART 语义导航：读 程序.lad（缺失时用 元素记录.tsv）和 符号地址.tsv，
+ * 生成一份 语义索引.json，再派生 速读.md 与 地址索引.csv；同步修 00-目录.md 的读法口径。
+ */
+export function buildSmartQuickRead(outDir, projectPath) {
+  const symText = readText(join(outDir, '符号地址.tsv'))
+  const symbolsByAddr = parseSymbolTsv(symText)
+  const nameToAddr = new Map()
+  for (const line of symText.split(/\r?\n/)) {
+    if (line.trim() === '' || /^种类\t/.test(line)) continue
+    const cols = line.split('\t')
+    const name = (cols[1] || '').trim()
+    const addr = (cols[2] || '').trim()
+    if (name && addr) nameToAddr.set(name, addr)
+  }
+  const lad = readText(join(outDir, '程序.lad'))
+  let blocks = []
+  let source = '程序.lad'
+  if (lad !== '') {
+    blocks = parseLadBlocks(lad)
+    for (const b of blocks) {
+      if (b.nets.length === 0 && b.lines.some(x => x.trim() !== '')) b.nets.push({ n: null, lines: b.lines.filter(x => x.trim() !== '') })
+    }
+  } else {
+    source = '元素记录.tsv'
+    const raw = []
+    for (const line of readText(join(outDir, '元素记录.tsv')).split(/\r?\n/)) {
+      if (line.trim() === '' || /^块\t/.test(line)) continue
+      const cols = line.split('\t')
+      if (cols.length < 3) continue
+      const block = (cols[0] || '').trim()
+      const net = Number((cols[1] || '').trim()) || null
+      const code = `${(cols[2] || '').trim()} ${(cols[3] || '').trim()}`.trim()
+      if (block !== '' && code !== '') raw.push({ block, net, code })
+    }
+    const bm = new Map()
+    for (const e of raw) {
+      let b = bm.get(e.block)
+      if (!b) { b = { name: e.block, lines: [], nets: [] }; bm.set(e.block, b); blocks.push(b) }
+      let n = b.nets.find(x => x.n === e.net)
+      if (!n) { n = { n: e.net, lines: [] }; b.nets.push(n) }
+      n.lines.push(e.code)
+    }
+  }
+  if (blocks.length === 0) return { ok: false, text: '没有 程序.lad 或 元素记录.tsv，SMART 速读层没生成' }
+  const readOp = (op) => /^(LD|LDI?|A|AN|O|ON|OR|ORI|NOT)$/i.test(op) || /^(LDB|LDW|LDD|AB|AW|AD|OB|OW|OD|AI|AO|AC)(<=|>=|<>|=|<|>)$/i.test(op)
+  const contactNoise = (op) => /^(LPS|LRD|LPP|EU|ED|NOP)$/i.test(op)
+  const mathBox = /^(MOV|MUL|DIV|ADD|SUB|INC|DEC|SHL|SHR|ROL|ROR|WAND|WOR|WXOR|TOD|BCD|I_B|B_I|I_DI|D_I|I_R|R_I|DI_R|R_D|ROUND|TRUNC|CEIL|FLOOR)/i
+  const timerBox = /^(TON|TOF|TONR|TU|TD|CTU|CTD|CTUD|CTU_PV|CTD_PV)/i
+  const blocksOut = []
+  const symbols = new Map()
+  // 先纳入符号表所有具名地址，未引用也会保留在索引里
+  for (const [addr, info] of symbolsByAddr.entries()) symbols.set(addr, { name: info.name, address: addr, type: info.type || addr.replace(/[0-9.].*$/, ''), comment: info.name, writes: [], reads: [], places: [] })
+  const resolveOperand = (tok) => {
+    const t = String(tok || '').replace(/〔[^〕]*〕/g, '').trim()
+    const q = /^"([^"]+)"$/.exec(t)
+    if (q) return nameToAddr.get(q[1]) || null
+    const m = /^(SM|[IQMVTSC])([XBWDL])?(\d+(?:\.\d+)?)$/.exec(t)
+    return m ? t : null
+  }
+  const splitOperands = (rest) => {
+    const out = []
+    let cur = '', quote = false
+    for (const ch of String(rest)) {
+      if (ch === '"') quote = !quote
+      if (ch === ',' && !quote) { out.push(cur.trim()); cur = '' } else cur += ch
+    }
+    if (cur.trim() !== '') out.push(cur.trim())
+    return out
+  }
+  let totalInstr = 0
+  const note = (addr, role, ref) => {
+    if (!addr) return
+    let s = symbols.get(addr)
+    if (!s) { s = { name: addr, address: addr, type: addr.replace(/[0-9.].*$/, ''), comment: '', writes: [], reads: [], places: [] }; symbols.set(addr, s) }
+    s[role].push(ref)
+  }
+  for (const block of blocks) {
+    const netsOut = []
+    for (const net of block.nets) {
+      const netKey = net.n === null ? block.name : `${block.name} N${net.n}`
+      const insts = []
+      const ops = new Map()
+      const calls = []
+      let idx = 0
+      for (const rawLine of net.lines) {
+        const text = String(rawLine).trim()
+        if (text === '') continue
+        idx += 1
+        const m = /^(\S+)\s*(.*)$/.exec(text)
+        if (!m) continue
+        const op = m[1]
+        const rest = m[2] || ''
+        const operands = splitOperands(rest)
+        const addrOps = operands.map(x => ({ raw: x, addr: resolveOperand(x) }))
+        const withAddr = addrOps.filter(x => x.addr)
+        const writes = [], reads = [], unknown = []
+        if (/^CALL$/i.test(op)) {
+          if (rest.trim()) calls.push(rest.trim())
+        } else if (contactNoise(op)) {
+          // 栈/边沿不涉及地址
+        } else if (readOp(op)) {
+          for (const x of withAddr) reads.push(x.addr)
+        } else if (/^(=|S|R)$/.test(op)) {
+          if (withAddr.length > 0) writes.push(withAddr[0].addr)
+        } else if (timerBox.test(op)) {
+          if (withAddr.length > 0) writes.push(withAddr[0].addr)
+          for (const x of withAddr.slice(1)) reads.push(x.addr)
+        } else if (mathBox.test(op)) {
+          if (withAddr.length > 0) writes.push(withAddr[withAddr.length - 1].addr)
+          for (const x of withAddr.slice(0, -1)) reads.push(x.addr)
+        } else {
+          for (const x of withAddr) unknown.push(x.addr)
+        }
+        const ref = { block: block.name, net: net.n, index: idx }
+        const place = net.n === null ? block.name : `${block.name} N${net.n}` + `#${idx}`
+        for (const a of writes) note(a, 'writes', ref)
+        for (const a of reads) note(a, 'reads', ref)
+        for (const a of unknown) note(a, 'writes', ref) // 未识别指令只占位：不参与读写角色；在 places 里记未知
+        for (const a of [...writes, ...reads, ...unknown]) { const s = symbols.get(a); if (s && !s.places.includes(place)) s.places.push(place) }
+        if (!contactNoise(op) && !readOp(op)) ops.set(op, (ops.get(op) || 0) + 1)
+        insts.push({ index: idx, op, text, writes: [...new Set(writes)], reads: [...new Set(reads)], unknown: [...new Set(unknown)] })
+        totalInstr += 1
+      }
+      const act = [...ops.entries()].map(([o, n]) => n > 1 ? `${o}×${n}` : o)
+      if (calls.length > 0) act.push('CALL:' + calls.join('、'))
+      netsOut.push({ net: net.n, title: net.n === null ? block.name : `${block.name} N${net.n}`, actions: act.join(' ') || '触点逻辑', instructions: insts, writes: [...new Set(insts.flatMap(x => x.writes))], reads: [...new Set(insts.flatMap(x => x.reads))], calls })
+    }
+    blocksOut.push({ name: block.name, nets: netsOut })
+  }
+  const syms = [...symbols.values()].sort((a, b) => compareAddressSmart(a.address, b.address))
+  // 未识别指令的地址：仅出现在 unknown，不冒充写，不计入 writes/reads；撤掉上面的占位记账
+  for (const s of syms) {
+    for (const role of ['writes', 'reads']) {
+      const seen = new Set()
+      s[role] = s[role].filter(r => { const k = `${r.block}#${r.net ?? ''}#${r.index}`; if (seen.has(k)) return false; seen.add(k); return true })
+    }
+    s.places = [...new Set(s.places)]
+  }
+  // 若上面把 unknown 记入 writes，这里按指令实际角色重建符号读写，避免未识别地址被误报为写
+  for (const s of syms) { s.writes = []; s.reads = [] }
+  for (const b of blocksOut) for (const n of b.nets) for (const x of n.instructions) {
+    for (const a of x.writes) { const s = symbols.get(a); if (s) s.writes.push({ block: b.name, net: n.net, index: x.index }) }
+    for (const a of x.reads) { const s = symbols.get(a); if (s) s.reads.push({ block: b.name, net: n.net, index: x.index }) }
+  }
+  const idx = { schema: 1, plc: 'siemens-smart', project: basename(projectPath), source, blocks: blocksOut, symbols: syms }
+  writeFileSync(join(outDir, '语义索引.json'), `${JSON.stringify(idx, null, 2)}\n`, 'utf8')
+  const labelOf = (addr) => { const s = symbolsByAddr.get(addr); return s && s.name ? `${addr}(${shortName(s.name)})` : addr }
+  const listCell = (arr) => { const shown = arr.slice(0, 8).map(labelOf).join('、'); return (shown || '-') + (arr.length > 8 ? ` …共${arr.length}` : '') }
+  const md = [
+    `# ${basename(projectPath)} 速读（西门子S7-200 SMART语义导航）`, '',
+    `- 范围：${blocksOut.length} 块 / ${blocksOut.reduce((n, b) => n + b.nets.length, 0)} 个网络 / ${totalInstr} 条指令；来源 ${source}。`,
+    '- **AI 先读 速读.md**：每块/网络一行给主要动作、写地址、读地址；写读地址带符号表短名。',
+    '- 要某网络逐条指令：`smart_context.py <解码目录> --network <块名> --net <网络号>` 或 `--block <块名>`；查地址谁写谁读：`--address <地址>`；查符号：`--symbol <符号名>`。',
+    '- `语义索引.json` 收逐条指令、写读点与符号表；`地址索引.csv` 由它派生；`程序.lad`、`元素记录.tsv`仍是原始核对件，`程序速览.md`是右侧栏阅读件。', '',
+    '| 块/网络 | 主要动作 | 写 | 读 |', '|---|---|---|---|',
+  ]
+  for (const b of blocksOut) for (const n of b.nets) md.push(`| ${mdCell(n.title)} | ${mdCell(n.actions)} | ${mdCell(listCell(n.writes))} | ${mdCell(listCell(n.reads))} |`)
+  md.push('', '## 边界', '', '- 触点/比较只读；线圈、置位/复位、定时器/计数器与算术指令盒按 IN 读、OUT 写判定；识别不了的指令只标在指令的 unknown 与地址索引的 `?`，不冒充已定读写。符号以 `符号地址.tsv` 为准，未命名地址只给地址。', '')
+  writeFileSync(join(outDir, QUICKREAD_NAME), `${md.join('\n')}\n`, 'utf8')
+  const csv = ['地址,名称,类型,读写,写于,读于,涉及单元,备注']
+  const refs = (arr) => { const v = arr.map(r => `${r.block} N${r.net ?? '-'}#${r.index}`); return v.length > 10 ? `${v.slice(0, 10).join(' ')} 等${v.length}处` : v.join(' ') }
+  for (const s of syms) {
+    // 地址索引只列程序里出现过的地址；符号表里从未引用的声明仍保留在语义索引，角色为空引用
+    if (s.writes.length === 0 && s.reads.length === 0) continue
+    const role = s.writes.length && s.reads.length ? 'RW' : s.writes.length ? 'W' : 'R'
+    const where = [...new Set([...s.writes, ...s.reads].map(r => r.net === null ? r.block : `${r.block} N${r.net}`))].join(' ')
+    csv.push([s.address, s.comment || '-', s.type, role, refs(s.writes), refs(s.reads), where, '写于/读于＝块 网络#该网络第几条指令；未识别指令不判角色'].map(csvCell).join(','))
+  }
+  writeFileSync(join(outDir, ADDRESS_INDEX_NAME), `\ufeff${csv.join('\r\n')}\r\n`, 'utf8')
+  const cat = join(outDir, '00-目录.md')
+  if (existsSync(cat)) {
+    let txt = readFileSync(cat, 'utf8')
+    const block = ['## 怎么查（按问题挑一条，别整份读文件）', '',
+      '- **AI 先读 速读.md**：每块/网络一行给主要动作、写读地址及符号短名；再按需用 `python smart_context.py <解码目录> --network 块 --net N` 或 `--address 地址`。',
+      '- 某地址谁写谁读 → `smart_context.py <解码目录> --address <地址>` 或 `--symbol <符号名>`；地址总表仍可看 `地址索引.csv`。',
+      '- 某网络梯形图/指令序列 → `ladder-auto` 或 `smart-lad`（block、net）；子程序结构 → `smart-pou-structure`。',
+      '- 地址规划/冲突 → `smart-free-space`、`smart-conflict`；原始核对才回到 `程序.lad`、`元素记录.tsv`、`分析.md`。', '',
+      '## 文件（要什么读什么）', '',
+      '| 文件 | 用途 | 读不读 |', '|---|---|---|',
+      '| 速读.md | 语义导航：每块/网络一行动作、写、读 | AI先读 |',
+      '| 语义索引.json | 单一结构化索引：块/网络/逐条指令、写读点、全部符号 | AI/查询工具 |',
+      '| 地址索引.csv | 地址→符号名、类型、读写角色、定位点 | 按地址查 |',
+      '| 程序.lad | 按块分段的LAD指令序列原文 | 需要原文时按块/网络取 |',
+      '| 元素记录.tsv / 符号地址.tsv | 元素明细 / 名字↔地址 | 按需核对/查符号 |',
+      '| 分析.md | 已有信号流、空闲段、静态体检结论 | 要结论时读 |',
+      '| 记录.json / 字符串全录.txt / 解码报告.md | 原始记录、全量字符串、报告 | 取证件，不先读 |', '',
+      ''].join('\n')
+    if (/## 怎么查[\s\S]*?(?=梯形图不落盘)/.test(txt)) txt = txt.replace(/## 怎么查[\s\S]*?(?=梯形图不落盘)/, block)
+    writeFileSync(cat, txt, 'utf8')
+  }
+  return { ok: true, text: `速读: ${join(outDir, QUICKREAD_NAME)}\n语义索引: ${join(outDir, '语义索引.json')}\n地址索引: ${join(outDir, ADDRESS_INDEX_NAME)}` }
+}
+
+function compareAddressSmart(a, b) {
+  const ma = /^(SM|[IQMVTSC])/.exec(a), mb = /^(SM|[IQMVTSC])/.exec(b)
+  const order = { I: 0, Q: 1, M: 2, V: 3, S: 4, T: 5, C: 6, SM: 7 }
+  const ta = ma ? order[ma[1]] : 99, tb = mb ? order[mb[1]] : 99
+  if (ta !== tb) return ta - tb
+  const na = parseFloat(a.replace(/^[A-Z]+[XBWDL]?/, '')) || 0, nb = parseFloat(b.replace(/^[A-Z]+[XBWDL]?/, '')) || 0
+  return na - nb || a.localeCompare(b)
+}
+
+/**
  * 去掉 ST 注释（// 与 (* ... *)），保留行结构。
  * @param {string} text - ST 文本。
  * @returns {string} 去注释文本。
@@ -668,91 +987,74 @@ function classifyStLine(line, touch, resolve) {
  * @returns {{ ok: boolean, text: string }} 结果。
  */
 export function buildCodesysQuickRead(outDir, projectPath) {
-  let files = []
-  try {
-    files = readdirSync(join(outDir, 'pous'), { withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.txt'))
-      .map(entry => entry.name)
-  } catch (_missing) {
-    return { ok: false, text: '没有 pous 目录，CoDeSys 速读层没生成' }
-  }
-  if (files.length === 0) return { ok: false, text: 'pous 里没有 .txt，速读层没生成' }
-  files.sort((a, b) => a.localeCompare(b, 'zh', { numeric: true }))
-  const rows = []
-  const byAddress = new Map()
-  const symbolAddress = new Map()
-  const addrNames = new Map()
-  for (const file of files) {
-    const lines = stripStComments(readText(join(outDir, 'pous', file))).split(/\r?\n/)
-    for (const line of lines) {
-      const at = /^\s*(\S+)\s+AT\s*(%[A-Za-z0-9_.]+)/.exec(line)
-      if (at !== null) {
-        symbolAddress.set(at[1], at[2])
-        addrNames.set(at[2], at[1])
-      }
-    }
-  }
-  for (const file of files) {
-    const body = readText(join(outDir, 'pous', file))
-    if (body === '') continue
-    const lines = stripStComments(body).split(/\r?\n/)
-    const kindLine = lines.find(line => /^\s*(PROGRAM|FUNCTION_BLOCK|FUNCTION|INTERFACE|TYPE|VAR_GLOBAL)\b/i.test(line)) || ''
-    const kind = kindLine === '' ? 'POU' : kindLine.trim().split(/\s+/)[0].toUpperCase()
-    const decls = lines.filter(line => /^\s*\S+\s*:/.test(line)).length
-    const rowsAddresses = []
-    for (const line of lines) {
-      for (const match of line.matchAll(/%[IQM][XBWDL]?\d+(?:\.\d+)?/gi)) rowsAddresses.push(match[0])
-    }
-    const unique = [...new Set(rowsAddresses)]
-    const blockName = file.replace(/\.txt$/i, '')
-    const touch = (addr, role, ref) => {
-      let item = byAddress.get(addr)
-      if (item === undefined) {
-        item = { where: new Set(), name: addrNames.get(addr) || '-', type: addr.slice(0, 3), w: new Set(), r: new Set() }
-        byAddress.set(addr, item)
-      }
-      item.where.add(blockName)
-      if (role === 'W') item.w.add(ref)
-      if (role === 'R') item.r.add(ref)
-    }
-    for (let li = 0; li < lines.length; li += 1) {
-      classifyStLine(lines[li], (addr, role) => touch(addr, role, `${blockName}#L${li + 1}`), name => symbolAddress.get(name))
-    }
-    for (const addr of unique) touch(addr, '?', '')
-    rows.push({ name: file.replace(/\.txt$/i, ''), kind, lines: lines.length, decls, addresses: unique, file: `pous/${file}` })
-  }
-  if (rows.length === 0) return { ok: false, text: 'pous 正文全读不到，速读层没生成' }
+  const idxFile = join(outDir, '语义索引.json')
+  if (!existsSync(idxFile)) return { ok: false, text: '缺少 语义索引.json（read_project.py 未生成语义索引）' }
+  let idx
+  try { idx = JSON.parse(readFileSync(idxFile, 'utf8')) } catch (e) { return { ok: false, text: `语义索引.json 读取失败: ${e.message}` } }
+  const objects = Array.isArray(idx.objects) ? idx.objects : []
+  const symbols = Array.isArray(idx.symbols) ? idx.symbols : []
+  const readable = objects.filter(o => o.mode !== 'raw-evidence')
+  if (readable.length === 0) return { ok: false, text: '语义索引里没有可读源码对象' }
+  const raw = objects.filter(o => o.mode === 'raw-evidence')
+  const order = { TASK: 0, PROGRAM: 1, ACTION: 2, FUNCTION_BLOCK: 3, METHOD: 4, FUNCTION: 5, VAR_GLOBAL: 6, TYPE: 7 }
+  readable.sort((a, b) => (order[a.kind] ?? 9) - (order[b.kind] ?? 9) || String(a.name).localeCompare(String(b.name), 'zh', { numeric: true }))
+  const brief = s => String(s || '').replace(/\s+/g, ' ').replace(/\|/g, '／').slice(0, 150)
   const md = [
-    `# ${basename(projectPath)} 速读（CoDeSys 自动生成）`,
+    `# ${basename(projectPath)} 速读（CoDeSys 语义导航）`,
     '',
-    `- 规模: ${rows.length} 个 POU；ST 无可靠网络边界，按 POU 索引`,
-    '- 用法: 先按 POU 名读本表，再打开对应 `pous/<块>.txt`；不要整份读全部 POU。',
-    '- 地址数: ST 里直接写 `%I/%Q/%M` 的地址；符号变量未列地址时为空。',
-    '- 地址索引: 写于/读于＝POU#行号；未用＝只在声明里或没按地址直接读写。',
+    `- 范围: ${readable.length} 个可读代码对象（pous/）；${raw.length} 个原始串证据已分流 raw/，非可信ST，不参与调用和符号索引。`,
+    '- **AI 先读 速读.md**：本页按任务、程序、动作给角色与调用关系；要正文或条件细节，只打开对应 `pous/<对象>.txt`，行号即文件实际行号。',
+    '- 查变量/地址：`地址索引.csv`（同一份语义索引派生）或 `语义索引.json`；按对象/符号取上下文用 codesys_context.py。',
+    '- `程序速览.md` 是右侧栏全文阅读件，不是AI入口；`工程内容报告.md`、`全部字符串.txt`、`raw/` 是取证件。',
     '',
-    '| POU | 类型 | 行 | 声明行 | 地址数 | 文件 |',
-    '|---|---|---:|---:|---:|---|',
+    '## 任务入口',
+    '',
+    '| 任务 | 挂载程序 |',
+    '|---|---|',
   ]
-  for (const row of rows) md.push(`| ${mdCell(row.name)} | ${mdCell(row.kind)} | ${row.lines} | ${row.decls} | ${row.addresses.length} | ${mdCell(row.file)} |`)
-  md.push('', '## 未决', '', '- POU 内部调用关系、变量读写与未识别 ST 语法，仍以 `pous` 正文和 `工程内容报告.md` 为准。', '')
+  for (const o of readable.filter(x => x.kind === 'TASK')) md.push(`| ${mdCell(o.name)} | ${mdCell((o.task_programs || []).join('、') || '（无）')} |`)
+  md.push('', '## 程序、动作与功能块', '', '| 对象 | 类型 | 归属 | 调用 / 被调用 | 说明 |', '|---|---|---|---|---|')
+  for (const o of readable.filter(x => ['PROGRAM', 'ACTION', 'FUNCTION_BLOCK', 'METHOD', 'FUNCTION'].includes(x.kind))) {
+    const calls = (o.calls || []).filter(c => c.scope === 'project').map(c => c.target_name || c.name)
+    const uniqCalls = [...new Set(calls)]
+    const ext = (o.calls || []).filter(c => c.scope === 'external').length
+    const rel = []
+    if (uniqCalls.length > 0) rel.push('调用 ' + uniqCalls.join('、'))
+    if (ext > 0) rel.push(`库/外部调用${ext}处`)
+    if ((o.called_by || []).length > 0) rel.push('被 ' + o.called_by.join('、') + ' 调用')
+    md.push(`| ${mdCell(o.name)} | ${mdCell(o.kind)} | ${mdCell(o.parent || '')} | ${mdCell(rel.join('；'))} | ${mdCell(brief(o.summary))} |`)
+  }
+  md.push('', '## 全局声明与类型', '')
+  for (const o of readable.filter(x => ['VAR_GLOBAL', 'TYPE'].includes(x.kind))) {
+    md.push(`- **${o.name}**（${o.kind}，${o.declarations ? o.declarations.length : 0} 项）：${brief(o.summary) || o.file}`)
+  }
+  if (raw.length > 0) md.push('', '## 原始串证据（不是程序）', '', `- ${raw.length} 个对象：${raw.map(o => o.name).join('、')}。文件在 raw/，仅供核对设备属性或无法还原的原始串。`)
+  const namedAddr = symbols.filter(s => s.address && s.name !== '-').length
+  md.push('', '## 符号与地址', '', `- 语义索引共 ${symbols.length} 个声明符号，其中具名带地址 ${namedAddr} 个；读写位置见地址索引.csv。`)
+  md.push('', '## 边界', '', '- 调用关系来自可读ST里的显式 `名称(...)`；外部库/函数只计数不展开。变量读写按赋值左值判写、其他出现判读；结构体成员与间接指针只记到被识别到的符号。源码与行号以 `pous/` 为准。', '')
   writeFileSync(join(outDir, QUICKREAD_NAME), `${md.join('\n')}\n`, 'utf8')
-  writeAddressCsv(outDir, [...byAddress.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0], 'zh', { numeric: true }))
-    .map(([addr, item]) => {
-      const role = roleOf({ reads: item.r.size > 0, writes: item.w.size > 0 })
-      const shown = role === '?' ? '未用' : role
-      return {
-        addr,
-        name: item.name,
-        type: item.type,
-        role: shown,
-        writes: refsText(item.w),
-        reads: refsText(item.r),
-        where: [...item.where].join(' '),
-        note: shown === '未用' ? '仅声明或未在 ST 直接读写；可能由屏/外部写入' : '写于/读于＝POU#行号；ST 赋值左侧写、右侧与条件读',
-      }
-    }))
-  return { ok: true, text: `速读: ${join(outDir, QUICKREAD_NAME)}\n地址索引: ${join(outDir, ADDRESS_INDEX_NAME)}` }
+  // 同步修 00-索引.md 的文件清单与读法，避免旧文案把速读说成网络表或把速览当AI入口
+  const idxPath = join(outDir, '00-索引.md')
+  if (existsSync(idxPath)) {
+    let txt = readFileSync(idxPath, 'utf8')
+    const filesBlock = ['## 文件', '', '| 文件 | 读者 | 说明 |', '|---|---|---|',
+      `| pous/ | 人＋AI | 可读源码 ${readable.length} 个：PROGRAM、ACTION、METHOD、FUNCTION_BLOCK、TYPE、全局变量等，ST 正文与所在行号以此为准 |`,
+      `| raw/ | 仅核对 | 原始串证据 ${raw.length} 个，含设备属性或未能还原的元数据；不是可信ST，不参与调用/变量索引 |`,
+      '| 速读.md | AI | 语义导航：先看任务入口、程序/动作职责与调用，再按需读 pous |',
+      '| 语义索引.json | AI／查询工具 | 单一结构化索引：对象、调用、called_by、声明符号、读写点；地址索引由它派生 |',
+      '| 地址索引.csv | AI／人 | 带地址变量的读写点（对象#pous行号） |',
+      '| 程序速览.md | 人（右侧栏） | 全文阅读件，不重复作为AI入口 |',
+      '| 对象表.md / 项目树.md | 核对 | 对象归属、模式、父子树 |',
+      '| 工程内容报告.md / 全部字符串.txt | 证据 | 原始导出，查不到时再定向检索 |', '', ''].join('\n')
+    if (/## 文件[\s\S]*?(?=## 读法)/.test(txt)) txt = txt.replace(/## 文件[\s\S]*?(?=## 读法)/, filesBlock)
+    const readBlock = ['## 读法', '',
+      '- **AI 先读 速读.md**：按任务→程序→动作定位职责与调用；然后仅打开相关的 `pous/<对象>.txt`，或用 `codesys_context.py --object/--symbol/--address` 取上下文。',
+      '- 变量/地址用 `地址索引.csv`；全文 `程序速览.md`、原始 `raw/` 与 `工程内容报告.md` 不先读。',
+      '- 源码行号＝pous文件实际行号；工程改动后重新解码，旧索引即过期。', '', ''].join('\n')
+    if (/## 读法[\s\S]*?(?=## POU\/对象清单)/.test(txt)) txt = txt.replace(/## 读法[\s\S]*?(?=## POU\/对象清单)/, readBlock)
+    writeFileSync(idxPath, txt, 'utf8')
+  }
+  return { ok: true, text: `速读: ${join(outDir, QUICKREAD_NAME)}\n语义索引: ${idxFile}\n地址索引: ${join(outDir, ADDRESS_INDEX_NAME)}` }
 }
 
 /**

@@ -134,7 +134,7 @@ def main():
     md.append('| 中文名与注释.txt | 全部 GBK 中文串（变量中文名、注释、报警文本） |\n')
     md.append('\n## 怎么用\n')
     md.append('- 问「这台机器有哪些功能点/报警/参数」→ 读 中文名与注释.txt（按关键词 grep）。\n')
-    md.append('- 问「某个变量叫什么、属于哪个块」→ 在 符号名.txt 里 grep 前缀（如 `ACS_`、`ADDAXIS_`）。\n')
+    md.append('- 问「某个变量叫什么、属于哪个块」→ 在 符号名.txt 里按前缀或关键词 grep。\n')
     md.append('- 不要拿这两个文件推逻辑：它们只有名字，没有程序结构。\n')
     with open(os.path.join(outd, '00-目录.md'), 'w', encoding='utf-8') as f:
         f.write(''.join(md))
