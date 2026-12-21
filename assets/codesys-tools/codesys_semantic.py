@@ -7,7 +7,7 @@
 不解析 raw/ 原始串证据，不把库外部调用当成工程内调用。纯静态解析，结果行号对应 pous 文件实际行号。
 """
 from __future__ import annotations
-import csv, json, os, re
+import csv, json, os, re, sys
 from collections import defaultdict
 
 INDEX_NAME = "语义索引.json"
@@ -19,6 +19,20 @@ CONTROL_WORDS = {"IF", "THEN", "ELSE", "ELSIF", "END_IF", "CASE", "OF", "END_CAS
                  "FUNCTION", "FUNCTION_BLOCK", "PROGRAM", "METHOD", "TYPE", "END_TYPE", "STRUCT", "END_STRUCT", "VAR", "END_VAR",
                  "ARRAY", "POINTER", "REFERENCE", "AT", "VAR_INPUT", "VAR_OUTPUT", "VAR_IN_OUT", "VAR_TEMP", "VAR_GLOBAL",
                  "VAR_STAT", "VAR_INST", "CONSTANT", "RETAIN", "PERSISTENT", "SUPER", "THIS"}
+
+# 地址比较与排序统一走唯一核心 addr_compare.py，本文件不再另写规则。
+_CORE_DIR = os.path.dirname(os.path.abspath(__file__))
+if _CORE_DIR not in sys.path:
+    sys.path.insert(0, _CORE_DIR)
+from addr_compare import AddressError as _AddressError, address_sort_key as _core_address_sort_key
+
+
+def _address_sort_key(addr):
+    """核心排序键；源码里认不出的写法不参与比较，统一排最后并按原文稳定排。"""
+    try:
+        return (0, _core_address_sort_key(addr))
+    except _AddressError:
+        return (1, str(addr))
 
 
 def strip_comments(line, state=None):
@@ -365,7 +379,7 @@ def build_semantic(out_dir, project_path, objs):
                      "reads": " ".join("%s#L%d" % (r["object"], r["line"]) for r in reads),
                      "where": " ".join(where),
                      "note": ("仅声明，未在可读ST中直接读写；可能由屏/外部写入" if role == "未用" else "写于/读于＝对象#pous行号；赋值左值为写、其余引用为读")})
-    rows.sort(key=lambda r: (r["addr"], r["name"]))
+    rows.sort(key=lambda r: (_address_sort_key(r["addr"]), r["name"]))
     with open(os.path.join(out_dir, ADDR_CSV_NAME), "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["地址", "名称", "类型", "读写", "写于", "读于", "涉及单元", "备注"])

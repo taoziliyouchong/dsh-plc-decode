@@ -176,6 +176,68 @@ class TestGenericChecks(unittest.TestCase):
         # axis.ib_PositionEnable 含位置语义，但比较两侧只有稳定步序号与常数，不应误报
         self.assertFalse(fails, fails)
 
+    def test_persistent_registration_without_var_block_is_reported(self):
+        lines = ["{attribute 'qualified_only'}", '\t// 生成持久变量的实例路径',
+                 '\tGVL_Demo.keptValue: UINT;', 'END_VAR']
+        fails, notes = [], []
+        cp.check_persistent_format(self.fake_ctx(lines), fails, notes)
+        self.assertTrue(any('缺变量段头' in f for f in fails), fails)
+        self.assertTrue(any('变量段外' in f for f in fails), fails)
+
+    def test_complete_persistent_registration_passes(self):
+        lines = ["{attribute 'qualified_only'}", 'VAR_GLOBAL PERSISTENT RETAIN',
+                 '\t// 生成持久变量的实例路径', '\tGVL_Demo.keptValue: UINT;', 'END_VAR']
+        fails, notes = [], []
+        cp.check_persistent_format(self.fake_ctx(lines), fails, notes)
+        self.assertFalse(fails, fails)
+        self.assertTrue(any('1 条登记与 1 条生成注释' in n for n in notes), notes)
+
+    def test_persistent_registration_missing_comment_or_end_is_reported(self):
+        lines = ["{attribute 'qualified_only'}", 'VAR_GLOBAL PERSISTENT RETAIN',
+                 '\tGVL_Demo.keptValue: UINT;', '\tGVL_Demo.other: BOOL;']
+        fails, notes = [], []
+        cp.check_persistent_format(self.fake_ctx(lines), fails, notes)
+        self.assertTrue(any('END_VAR 数量' in f for f in fails), fails)
+        self.assertTrue(any('生成注释 0 条、段内登记 2 条' in f for f in fails), fails)
+
+    @staticmethod
+    def task_ctx(payload):
+        from types import SimpleNamespace
+        strings = [b'Zero', b'P1', b'P2', b'P3', b'True', b'Leadshine', b'Project Settings']
+        return SimpleNamespace(strings=strings, objs=[('demo-task.object', payload, None)])
+
+    def test_task_call_list_valid_items_and_separators_pass(self):
+        # 0F 2A <配置区…> 0F 29；两项：<P1引用> 11 29 <P2引用> 11 00；配置区末值=2
+        payload = bytes([0x0F, 0x2A, 0x00, 0x83, 0x01, 0x02, 0x0F, 0x29,
+                         0x01, 0x11, 0x29, 0x02, 0x11, 0x00, 0x01, 0x11])
+        fails, notes = [], []
+        cp.check_task_calls(self.task_ctx(payload), fails, notes)
+        self.assertFalse(fails, fails)
+        self.assertTrue(any('分隔/结束符' in n for n in notes), notes)
+
+    def test_task_call_list_dangling_separator_is_reported(self):
+        # 从三项删掉末项时，只删了「<P3引用> 11 00」却把前一项的 29 留下：
+        # <P1> 11 29 <P2> 11 29 00。计数仍是 2，旧检查会放过，但软件加载任务失败。
+        payload = bytes([0x0F, 0x2A, 0x00, 0x83, 0x01, 0x02, 0x0F, 0x29,
+                         0x01, 0x11, 0x29, 0x02, 0x11, 0x29, 0x00, 0x01, 0x11])
+        fails, notes = [], []
+        cp.check_task_calls(self.task_ctx(payload), fails, notes)
+        self.assertTrue(any('悬空分隔符' in f for f in fails), fails)
+
+    def test_task_call_list_count_mismatch_is_reported(self):
+        payload = bytes([0x0F, 0x2A, 0x00, 0x83, 0x01, 0x03, 0x0F, 0x29,
+                         0x01, 0x11, 0x29, 0x02, 0x11, 0x00, 0x01, 0x11])
+        fails, notes = [], []
+        cp.check_task_calls(self.task_ctx(payload), fails, notes)
+        self.assertTrue(any('配置区末值' in f for f in fails), fails)
+
+    def test_task_call_list_missing_terminator_is_reported(self):
+        payload = bytes([0x0F, 0x2A, 0x00, 0x83, 0x01, 0x02, 0x0F, 0x29,
+                         0x01, 0x11, 0x29, 0x02, 0x11, 0x01])
+        fails, notes = [], []
+        cp.check_task_calls(self.task_ctx(payload), fails, notes)
+        self.assertTrue(any('应为分隔符 0x29 或结束符' in f for f in fails), fails)
+
 
 if __name__ == '__main__':
     unittest.main()

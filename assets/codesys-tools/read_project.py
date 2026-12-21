@@ -474,7 +474,9 @@ def extract(project_path, out_dir):
         #    按 id/内容去重会丢行, 导致源码缺闭合语句。
         #  task 模式: lines 已在任务分支构造。
         #  fallback 模式: 保留按 id+内容去重 (该模式本就是"提取全部引用", 去重防膨胀)。
-        if mode == "record-container":
+        #  ACTION / METHOD 容器同样是按序的记录引用，同一行文本（如 END_IF、);）会重复出现；
+        #  去重会吃掉分支体内的赋值和闭合语句，必须与 record-container 一样全量按原序保留。
+        if mode in ("record-container", "action-container", "method-container"):
             lines = [decode(strings[cid]) for cid in content_ids]
         elif mode == "task":
             pass

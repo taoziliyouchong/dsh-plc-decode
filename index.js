@@ -120,6 +120,30 @@ function psq(value) {
   return `'${String(value).replace(/'/g, "''")}'`
 }
 
+/** 软件实开标记目录：与 check_edit.py 的 openable 检查共用；按文件内容哈希绑定，旧标记不能给新内容作保。 */
+const OPEN_MARK_DIR = process.env.DSH_OPENCHECK_DIR
+  || (process.env.DSH_HOME ? join(process.env.DSH_HOME, 'open-check') : join(tmpdir(), 'dsh-opencheck'))
+
+function writeOpenMarker(abs, openable) {
+  try {
+    const sha256 = createHash('sha256').update(readFileSync(abs)).digest('hex')
+    const marker = join(OPEN_MARK_DIR, sha256 + '.json')
+    if (openable) {
+      mkdirSync(OPEN_MARK_DIR, { recursive: true })
+      writeFileSync(marker, JSON.stringify({
+        openable: true,
+        sha256,
+        checkedAt: new Date().toISOString(),
+        method: 'LeadSys projects.open/close on a temporary copy',
+      }, null, 2), 'utf8')
+    } else {
+      rmSync(marker, { force: true })
+    }
+  } catch {
+    /* 标记写不成时仍由 openable=false 如实返回，不把异常当通过 */
+  }
+}
+
 function timestamp() {
   const d = new Date()
   const p = (n) => String(n).padStart(2, '0')
@@ -3706,7 +3730,7 @@ system.exit(0)
   // ── 工具：改后容器体检（就地改工程必跑）──
   ctx.tools.register({
     name: 'codesys-edit-check',
-    description: '改完 .project 后的容器体检：核对 zip 条目名序列、压缩方式、条目属性是否与基线一致，并列出与基线字节不同的条目。重写 zip 时换了压缩方式、改了条目属性、或改错了对象，都在这里露出来——这类偏差会让 LeadSys Studio 打开时断言失败（BinaryWriter 反序列化）。就地改工程时把改前副本传给 baseline。',
+    description: '改完 .project 后的容器体检：核对 zip 条目名序列、压缩方式、条目属性是否与基线一致，并列出与基线字节不同的条目；同时查软件实开标记 openable，只有 codesys-open-check 对当前这份文件真实打开通过并写入 true 才通过。重写 zip 时换了压缩方式、改了条目属性、或改错了对象，都在这里露出来。就地改工程时把改前副本传给 baseline。',
     parameters: {
       type: 'object',
       properties: {
@@ -3734,7 +3758,7 @@ system.exit(0)
         if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
         const base = resolve(args.baseline)
         if (!existsSync(base)) throw new Error(`基线不存在: ${args.baseline}`)
-        const r = await runPy(ctx, 'check_edit.py', [abs, '--baseline', base, '--only', 'zip-format'], dir,
+        const r = await runPy(ctx, 'check_edit.py', [abs, '--baseline', base, '--only', 'zip-format,openable'], dir,
           exec && exec.signal ? exec.signal : undefined)
         return { ok: r.ok, text: r.text }
       } catch (error) {
@@ -3821,7 +3845,7 @@ system.exit(0)
   // ── 工具：用软件自己验证能不能打开 ──
   ctx.tools.register({
     name: 'codesys-open-check',
-    description: '只读打开验证：复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本，返回「能打开」或软件原始错误。脚本不含保存或写入，原路径工程不交给无头进程；此工具只用于读取诊断，修改工程走二进制直改或可见界面。',
+    description: '软件实开检查（可打开标记）：复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本。真实打开成功时返回 openable=true 并按文件内容哈希写通过标记，check_edit.py 的 openable 项才判过；打不开返回 openable=false、软件原始错误并撤掉同内容标记，须先查因修复再重检。脚本不含保存，原路径工程不交给无头进程。',
     parameters: {
       type: 'object',
       properties: {
@@ -3838,9 +3862,10 @@ system.exit(0)
         type: 'object',
         properties: {
           ok: { type: 'boolean' },
+          openable: { type: 'boolean' },
           text: { type: 'string' },
         },
-        required: ['ok', 'text'],
+        required: ['ok', 'openable', 'text'],
         additionalProperties: false,
       },
       render: (_args, value) => [{ type: 'text', text: value.text }],
@@ -3851,6 +3876,7 @@ system.exit(0)
       if (!exe) {
         return {
           ok: false,
+          openable: false,
           text: '没找到 LeadSys Studio：给它传 exe 参数，或设环境变量 LEADSYS_STUDIO_EXE。',
         }
       }
@@ -3858,6 +3884,7 @@ system.exit(0)
       if (!profile) {
         return {
           ok: false,
+          openable: false,
           text: `没认出编辑器 profile：传 profile 参数，或设环境变量 LEADSYS_PROFILE（在 ${join(dirname(exe), '..', 'Profiles')} 里找 .profile 文件的文件名）。`,
         }
       }
@@ -3888,14 +3915,17 @@ system.exit(0)
         const opened = lines.includes('OPENED')
         const failed = lines.find(l => l.startsWith('FAILED'))
         if (opened && !failed) {
-          return { ok: true, text: `✅ 软件自己打开通过：${basename(abs)}` }
+          writeOpenMarker(abs, true)
+          return { ok: true, openable: true, text: `✅ 软件自己打开通过：${basename(abs)}\n标记：openable=true（已按当前文件内容登记，check_edit.py 的 openable 项可判过）` }
         }
+        writeOpenMarker(abs, false)
         const detail = failed
           ? failed.replace(/^FAILED\s*::\s*/, '')
           : `没有拿到打开结果（编辑器退出码 ${res.exitCode}${res.timedOut ? '，超时' : ''}）；可能是 profile 不对或被弹窗挡住。`
-        return { ok: false, text: `❌ 软件打不开：${basename(abs)}\n${detail}` }
+        return { ok: false, openable: false, text: `❌ 软件打不开：${basename(abs)}\n${detail}\n标记：openable=false（同内容旧标记已撤；先查因修复，再重新做本检查）` }
       } catch (error) {
-        return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
+        try { writeOpenMarker(abs, false) } catch { /* 保留原始异常 */ }
+        return { ok: false, openable: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
       } finally {
         try {
           rmSync(tmp, { recursive: true, force: true })

@@ -28,11 +28,14 @@
 python check_edit.py 改后.project --orig 原件.project
 python check_edit.py 改后.project --list
 python check_edit.py 改后.project --only persistent
+python check_edit.py 改后.project --only persistent-format
 python check_edit.py 改后.project --extra my_checks.py
 ```
 
 - `structure`：每对象能解析、重建与原字节一致、无空 section、section 末条不带终止符、cfg 末项等于记录数、字符串索引不越界。
 - `persistent`：持久变量三处一致——声明、`PersistentVars` 对象、`persistentvarlists.auxiliary`；只要有持久声明就必须逐条出现在实例清单里，声明存在而清单为空也直接判不过（软件编译报 C0244，运行期不保持、掉电回初值），不因注册表为空就把整项当作“没有持久变量”跳过；注册表序号从 1 连续、偏移递增；库对象的持久数据（类型名带点）允许没有声明条目。
+- `persistent-format`：`PersistentVars` 登记源自身合法——必须有 `VAR_GLOBAL PERSISTENT RETAIN` 段头与唯一 `END_VAR`，每条 `命名空间.变量: 类型;` 都在段内，生成注释与段内登记数量一致。缺段头时即使注册缓存为空也直接判不过，不依赖 `persistentvarlists.auxiliary` 是否已生成；每次改完持久登记都要单独跑这一项。
+- `taskcalls`：任务对象（节点类型 `0x2A`）的调用列表结构合法且项数与配置区末值一致。`0x0F 0x29` 之后的真实排布是：每项 `<程序名引用 varint> 0x11`，**相邻两项之间才有 `0x29` 分隔符**，最后一项的 `0x11` 后直接是 `0x00` 结束符。只删末项、把前一项的 `0x29` 留下（`… <末项引用> 0x11 0x29 0x00 …`）会形成悬空分隔符——项数仍对得上，旧检查会漏，但 LeadSys 加载时会把整条任务配置标红叉、项目只读/无法保存。增删调用项后必须跑本项。
 - `emptyseg`：无变量的空 VAR 段（段头紧跟 `END_VAR`）——删变量把段删空后常见，要清掉。
 - `identref`：标识符一致性——引用不分大小写，所有赋值目标（不按名字前缀或命名风格筛选；多行调用括号内的 `形参 :=` 不算赋值）必须在工程声明过；另附零引用声明清单（ST 里没引用，设备 I/O 映射可能仍按名字引用，删前查设备对象的映射表）。
 - `addrspan`：地址位级交叉——每个带 `AT` 的声明换算成地址空间（M／I／Q 分开）、位起点与位宽，两两查重叠；一方地址范围完全覆盖另一方的按可能的字／字节／位视图叠加列出并提示确认，只有部分相交的判交叉。位宽统一由 `type_layout_bits`／`address_span` 计算：基本类型查位宽表（BOOL 1 位；BYTE／SINT／USINT 8 位；WORD／INT／UINT 16 位；DWORD／DINT／UDINT／REAL 32 位；LWORD／LINT／ULINT／LREAL 64 位；TIME／DATE／TOD／DT 32 位，LTIME 等长类型 64 位），STRING 与 WSTRING 按容量含结束符换算，数组逐层展开多维与嵌套写法并按整型常量求边界；每个元素占「地址单元位宽与元素类型位宽较大者」再乘元素数。无法确定位宽的用户类型直接判不过，不按 1 位兜底。改位宽规则后跑同目录 `codesys-tools/test_check_edit.py`。
@@ -86,7 +89,7 @@ record   = <A: 9 字节小端整数> <B: varint> <0x20>
 
 ## 工具
 
-地址批量比较、排序（改声明顺序、核对地址大小时先用）：`assets/codesys-tools/addr_compare.py`，纯标准库，可 import 可命令行。规则：先比主编号，同号再比位号；跨区域只比编号，不当作物理重叠。常用 `parse_address`／`address_sort_key`／`sort_address_tokens`／`parse_declaration_line`／`extract_from_file`／`batch_sort`；命令行 `python addr_compare.py sort --json "D670 D3000 M550"`、`compare %MX1800.0 %MW3000`、`batch --json 批1.txt 批2.txt`（每个文件一组，解码后的声明文件只取带 AT 的地址）。修改工具只读用它算键、排序，不靠它改工程。
+地址批量比较、排序（改声明顺序、核对地址大小时先用）：`assets/codesys-tools/addr_compare.py`，纯标准库，可 import 可命令行。它是地址比较的唯一核心：CoDeSys 解码地址索引等调用它，别处不另写比较规则。规则：IEC 按区域（I→Q→M）分组，区内按真实起始位置排——字/双字/长字编号分别乘以 2/4/8 换算成起始字节，位地址取字节.位号，起始相同由粗到细（长字→双字→字→字节→位）；台达按器件类型（X→Y→M→S→T→C→D）分组、同类型按编号与位号；跨区域/类型只分组排列，不当作物理重叠。常用 `parse_address`／`address_sort_key`／`sort_address_tokens`／`parse_declaration_line`／`extract_from_file`／`batch_sort`；命令行 `python addr_compare.py sort --json "D670 D3000 M550"`、`compare %MX1800.0 %MW3000`、`batch --json 批1.txt 批2.txt`（每个文件一组，解码后的声明文件只取带 AT 的地址）。修改工具只读用它算键、排序，不靠它改工程。
 
 给已有 PROGRAM 新增一个真正的动作（Action）对象：`assets/codesys-tools/add_action.py`（写新文件，不改原工程）。动作是带自己 GUID 的独立记录容器（t=0x42），其 `.meta` 用 `0f 19 <self> <父PROGRAM> <名称> …` 指回父程序；`st_edit` 只改已有对象，所以本工具克隆一个现有动作的 `.meta`、`.object` 结构，追加字符串表并写入新 zip 条目。命令行：`python add_action.py 原.project 输出.project --parent <父程序名或GUID> --name <动作名> --body-file 正文.txt [--template <模板动作名或GUID>] [--force] [--json]`；库用 `from add_action import add_action`。规则：输出另存且不与原件同路径；父节点必须是已有 PROGRAM；同一父下动作不得重名；正文一行一条、空行忽略；工具只建动作对象，父程序的调用语句按需另写。写后重新解码确认新动作在父节点下、正文逐行一致，再走结构体检与只读打开验证；最终编译仍需软件确认。
 
@@ -131,12 +134,15 @@ A 值、cfg 里除记录数以外的项、type，都仍属未验证的改动范�
 - 查上下文用 `python assets/codesys-tools/codesys_context.py <解码目录> --object <对象名>`（取它和工程内调用的闭包）、`--symbol <变量名>`、`--address %MW…`、`--task <任务名>`、`--list`；只读索引与源码。
 - 核对产物：`python assets/codesys-tools/check_edit.py <工程.project> --decoded <解码目录> --only semantic`，查对象文件、行数、调用目标与 called_by、符号读写点、地址索引完整性和索引导航口径。改了导出规则时同批改这里。
 
-## 改完必跑的两步
+## 改完必须过的闸门：软件实开标记 openable=true
 
-1. 静态体检：`check_edit.py 改后.project --orig 原件.project`；`storefmt` 判新增对象的写法，其余项判结构与变量。这是只读 Python 检查。
-2. 软件自己打开：`codesys-open-check` 用编辑器无界面只读打开临时副本，返回「能打开」或软件原始报错；原路径工程不交给无头进程，无头脚本里只允许打开与关闭。
+判据只有一条：`codesys-open-check` 返回的 `openable` 必须为 `true`，`check_edit.py` 的 `openable` 项必须过。只有编辑器自己对当前改后内容真实打开通过才登记这个标记；解码能读、静态项全绿、容器体检通过都不等于软件能打开，不能作为交付依据。
 
-判据：两步都过才算改动可用；只过静态不算。
+1. 保留改前副本与基线，做静态体检：`check_edit.py 改后.project --orig 原件.project --baseline 基线.project`；结构、标识符、地址、容器写法等静态项是前置筛查。
+2. 对当前改后文件运行 `codesys-open-check`：工具复制临时副本，用编辑器无界面只打开／关闭，原路径工程不交给无头进程。成功返回 `openable:true`，按该文件内容的 SHA-256 写入通过标记，`check_edit.py` 与 `codesys-edit-check` 的 `openable` 项才判过。内容再改一位指纹就变，旧标记自动失效，必须对当前内容重跑。
+3. 打不开时工具返回 `openable:false`、给出软件原始错误并撤销同内容标记。此时先查清根因，再最小范围修复、重新体检与实开；禁止跳过 `openable`、用其它项全绿冒充通过或把未实开写成已通过。
+
+失败后的沉淀：规范表（本页）写通用做法与判据，检查表（同目录 `codesys-tools/check_edit.py`）同批加对应通用检查；变量名、地址、对象名、GUID、计数、文件尺寸与某台机器的标定值一律不进复用件。
 
 ## 持久变量三处
 
@@ -156,7 +162,7 @@ A 值、cfg 里除记录数以外的项、type，都仍属未验证的改动范�
 
 删一个 POU 要连它两条记录一起删：`{GUID}.object` 与 `{GUID}.meta`。只删 `.object`，项目树里会留一条指向空对象的记录。
 
-**任务对象的调用列表**：task 对象的负载是 `<配置 varints> 0x0F 0x29 <调用项>`，每个调用项形如 `<程序名引用> <17> <41>`。**配置区最后一个整数是调用项数**，增删调用项就要同步改它——不同步，软件加载时判为不一致。项数小于 128 时它是单字节，改它不动长度。
+**任务对象的调用列表**：task 对象（类型 `0x2A`）的负载是 `<配置 varints> 0x0F 0x29 <调用项>`。真实字节排布是：每项 `<程序名引用 varint> 0x11`，相邻两项之间用 `0x29` 分隔，**最后一项的 `0x11` 后直接是 `0x00` 结束符**（后面还有固定的尾部字节）。例：两项＝`<P1引用> 11 29 <P2引用> 11 00 …`；三项＝`<P1引用> 11 29 <P2引用> 11 29 <P3引用> 11 00 …`。**配置区最后一个整数是调用项数**，增删调用项就要同步改它——不同步，软件加载时判为不一致。项数小于 128 时它是单字节，改它不动长度。**删末项时必须把它前面的 `0x29` 分隔符一起删掉**：只删项留下 `… 末项引用 11 29 00 …` 是悬空分隔符，计数看着对，软件却拒绝正常加载（任务配置红叉、工程只读）；`taskcalls` 检查会拦这一类。任务对象是高风险的二进制结构，能用软件界面增删挂载就用界面；只改文本能达成同一运行效果时（例如把 `P01` 里的手动调用去掉、让任务自己挂的 `P02` 只跑一次），不要改任务对象。
 
 **预编译缓存**：`applicationcontext.<GUID>.precompileinfo.auxiliary` 里存着一份已编译对象的 `$<GUID>` 清单。删掉对象后这份清单里仍留着那个 GUID，软件可能按清单去取已经不存在的东西。这份文件是缓存，整个删掉即可，软件会重新预编译。
 

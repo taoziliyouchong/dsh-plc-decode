@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
-"""CoDeSys 工程修改工具用：PLC 地址批量解析、比较、排序（纯标准库，可 import 可命令行）。
+"""PLC 地址比较与排序的唯一核心实现（纯标准库，可 import、可命令行）。
+CoDeSys 解码地址索引、工程修改工具都调用本模块，别处不再另写比较规则。
 
 规则：
-  比较键 = (主编号, 位号)；位地址取 .n，非位地址取 -1（排在同编号位地址之前）。
-  先比主编号，同号再比位号；只比编号大小，不同区域不等于物理内存重叠。排序稳定，同键保持输入先后。
+  CODESYS/IEC 地址按真实起始位置排：各区域（I、Q、M）各自编号；位地址 .n 是字节编号.位号，
+  字节/字/双字/长字的编号是各自单位的序号（%MB2240 从字节 2240 起，%MW3000 从字节 6000 起，
+  %MD100 从字节 400 起，%ML10 从字节 80 起）。同一区域内按起始位序号排，起始相同由粗到细（长字→双字→字→字节→位）。
+  台达地址按器件类型分组（X→Y→M→S→T→C→D），同类型按编号、位号排。
+  不同区域/类型各自编号，只分组排列，不比较物理大小。排序稳定，同键保持输入先后。
 
 支持：CODESYS/IEC %MW3000 %MB2240 %MX2300.0 %MD100 %ML10 %IX0.7 %QX0.7 %QW4（% 可省）；
       台达简写 D670 M550 M2300.0 T0 C1 S20 X0 Y0；大小写不敏感、全角 ％ ． 兼容。
@@ -39,6 +43,10 @@ AREA_NAME = {'I': '输入区', 'Q': '输出区', 'M': '标志/寄存器区'}
 SIZE_NAME = {'X': '位', 'B': '字节', 'W': '字', 'D': '双字', 'L': '长字'}
 DELTA_NAME = {'D': ('D区', '数据寄存器（字）'), 'M': ('M区', '继电器位'), 'X': ('X区', '输入继电器位'),
               'Y': ('Y区', '输出继电器位'), 'T': ('T区', '定时器'), 'C': ('C区', '计数器'), 'S': ('S区', '状态继电器')}
+IEC_AREA_ORDER = {'I': 0, 'Q': 1, 'M': 2}
+IEC_SIZE_BYTES = {'X': 1, 'B': 1, 'W': 2, 'D': 4, 'L': 8}
+IEC_SIZE_ORDER = {'L': 0, 'D': 1, 'W': 2, 'B': 3, 'X': 4}
+DELTA_TYPE_ORDER = {'X': 0, 'Y': 1, 'M': 2, 'S': 3, 'T': 4, 'C': 5, 'D': 6}
 ABS_RE = re.compile(r'%[IQM][XBWDL]\d+(?:\.\d+)?', re.I)
 DECL_RE = re.compile(r'^\s*([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff]*)\s+(?:AT\s+(%[A-Z]{2}\d+(?:\.\d+)?)\s+)?:\s*(.*)$')
 SPLIT_RE = re.compile(r'[\s,;|、]+')
@@ -54,7 +62,7 @@ def _norm(s):
 
 
 def _stdio_utf8():
-    for stream in (sys.stdout, sys.stderr):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding='utf-8', errors='replace')
         except Exception:
@@ -82,6 +90,7 @@ def parse_address(token):
             raise AddressError('字节/字/双字/长字地址不能带位号：%s' % raw)
         return {'input': raw, 'canonical': '%%%s%s%d%s' % (area, size, number, '' if bit is None else '.%d' % bit),
                 'area': area, 'size': size, 'kind': 'iec', 'number': number, 'bit': bit,
+                'start_byte': number * IEC_SIZE_BYTES[size],
                 'type_name': '%s·%s（%%%s%s）' % (AREA_NAME[area], SIZE_NAME[size], area, size)}
     # 三、台达简写
     m = re.match(r'^([DMXYTCS])(\d+)(?:\.(\d+))?$', s)
@@ -109,9 +118,14 @@ def try_parse_address(token):
 
 
 def address_sort_key(address):
-    """(主编号, 位号键)；address 可为地址字符串或 parse_address 的 dict。非位地址位号键为 -1。"""
+    """升序键；address 可为地址字符串或 parse_address 的 dict。
+    IEC：(0, 区域序, 起始位序号, 粒度序)，起始相同由粗到细；台达：(1, 类型序, 编号, 位号键)，非位地址位号键为 -1。
+    同键即同一地址（同区域同起始同粒度 / 同类型同编号同位号）。"""
     p = parse_address(address) if isinstance(address, str) else address
-    return (p['number'], -1 if p.get('bit') is None else p['bit'])
+    if p['kind'] == 'iec':
+        bit = 0 if p.get('bit') is None else p['bit']
+        return (0, IEC_AREA_ORDER[p['area']], p['number'] * IEC_SIZE_BYTES[p['size']] * 8 + bit, IEC_SIZE_ORDER[p['size']])
+    return (1, DELTA_TYPE_ORDER[p['area']], p['number'], -1 if p.get('bit') is None else p['bit'])
 
 
 def compare_addresses(a, b):
@@ -200,11 +214,24 @@ def extract_declaration_addresses(text):
 
 
 def extract_from_file(path):
-    """文件含声明行只取声明的 AT 地址；否则按普通地址文本提取。"""
+    """文件取地址：有声明行只取声明的 AT 地址；否则先取全文里的 % 绝对地址，一个都没有才按普通地址文本拆。"""
     with open(path, 'r', encoding='utf-8-sig', errors='replace') as f:
         text = f.read()
     decl = extract_declaration_addresses(text)
-    return decl if decl else extract_addresses(text)
+    if decl is not None:
+        return decl
+    found = []
+    for line in str(text).splitlines():
+        found.extend(ABS_RE.findall(_norm(line)))
+    return found if found else split_address_text(text)
+
+
+def _make_batch(name, ordered):
+    """由已排序的地址列表生成一批结果（含该批的展示文本）。"""
+    b = {'name': str(name), 'count': len(ordered), 'ascending': [dict(p) for p in ordered],
+         'smallest': ordered[0], 'largest': ordered[-1]}
+    b['text'] = _format_one_batch(b)
+    return b
 
 
 def batch_sort(groups):
@@ -225,8 +252,7 @@ def batch_sort(groups):
         ordered = sort_address_tokens(toks, strict=True)
         if not ordered:
             raise AddressError('批次「%s」没有可用地址' % name)
-        batches.append({'name': str(name), 'count': len(ordered), 'ascending': [dict(p) for p in ordered],
-                        'smallest': ordered[0], 'largest': ordered[-1]})
+        batches.append(_make_batch(name, ordered))
         flat.extend(ordered)
     if not batches:
         raise AddressError('没有提供任何批次')
@@ -238,24 +264,45 @@ def _size_label(p):
     return str(p['number']) if p.get('bit') is None else '%d.%d' % (p['number'], p['bit'])
 
 
+def _position_label(p):
+    """给人看的比较依据：IEC 给起始字节（位地址带位号），台达给器件编号。"""
+    if p['kind'] == 'iec':
+        if p['size'] == 'X':
+            return '起始字节 %d 位 %d' % (p['number'], p['bit'])
+        return '起始字节 %d' % p['start_byte']
+    return '编号 %s' % _size_label(p)
+
+
+def _relation_text(x, y):
+    """两个已按升序排好的地址之间的大小关系说明。"""
+    if compare_addresses(x, y) == 0:
+        return '两者是同一地址（%s）。' % x['canonical']
+    if x['kind'] == y['kind'] and x['area'] == y['area']:
+        if x['kind'] == 'iec' and address_sort_key(x)[2] == address_sort_key(y)[2]:
+            return '起始位置相同：%s 覆盖 %s，按由粗到细排在前。' % (x['canonical'], y['canonical'])
+        return '%s < %s' % (x['canonical'], y['canonical'])
+    return '%s 排在 %s 之前（不同区域/类型，只分组排序，不比物理大小）' % (x['canonical'], y['canonical'])
+
+
+def _format_one_batch(b):
+    """单批结果转成人眼可读文本。"""
+    lines = ['【%s】共 %d 个地址，从小到大（同一区域按起始位置排，起始相同由粗到细；不同区域/器件类型分组）：' % (b['name'], b['count'])]
+    for j, a in enumerate(b['ascending'], 1):
+        lines.append('%d. %s ｜ %s ｜ %s' % (j, a['canonical'], a['type_name'], _position_label(a)))
+    lines.append('结论：最小 %s，最大 %s。' % (b['smallest']['canonical'], b['largest']['canonical']))
+    if b['count'] == 2:
+        x, y = b['ascending']
+        lines.append(_relation_text(x, y))
+    return '\n'.join(lines)
+
+
 def format_batch(result):
     """把 batch_sort 结果转成人眼可读文本。"""
-    lines = []
-    for i, b in enumerate(result['batches']):
-        if i:
-            lines.append('')
-        lines.append('【%s】共 %d 个，从小到大（先比主编号，同号再比位号）：' % (b['name'], b['count']))
-        for j, a in enumerate(b['ascending'], 1):
-            lines.append('%d. %s ｜ %s ｜ 编号 %s' % (j, a['canonical'], a['type_name'], _size_label(a)))
-        lines.append('本组：最小 %s，最大 %s。' % (b['smallest']['canonical'], b['largest']['canonical']))
-        if b['count'] == 2:
-            x, y = b['ascending']
-            c = compare_addresses(x, y)
-            lines.append('%s %s %s' % (x['canonical'], '=' if c == 0 else '<', y['canonical']))
+    parts = [b.get('text') or _format_one_batch(b) for b in result['batches']]
     if len(result['batches']) > 1:
-        lines += ['', '全部 %d 个地址的编号极值：最小 %s，最大 %s（只比编号与位号，不代表跨区域物理重叠）。' % (
-            result['count'], result['smallest']['canonical'], result['largest']['canonical'])]
-    return '\n'.join(lines)
+        parts.append('全部 %d 个地址的排序首尾：第一 %s，最后 %s（不同区域/类型只分组排列，不代表物理大小）。' % (
+            result['count'], result['smallest']['canonical'], result['largest']['canonical']))
+    return '\n\n'.join(parts)
 
 
 def _clean_for_json(obj):
@@ -285,10 +332,9 @@ def main(argv=None):
                 print(json.dumps(_clean_for_json(out), ensure_ascii=False, indent=2))
             else:
                 for i, p in enumerate(ordered, 1):
-                    print('%d. %s ｜ %s ｜ 编号 %s' % (i, p['canonical'], p['type_name'], _size_label(p)))
+                    print('%d. %s ｜ %s ｜ %s' % (i, p['canonical'], p['type_name'], _position_label(p)))
                 if len(ordered) == 2:
-                    c = compare_addresses(ordered[0], ordered[1])
-                    print('%s %s %s' % (ordered[0]['canonical'], '=' if c == 0 else '<', ordered[1]['canonical']))
+                    print(_relation_text(ordered[0], ordered[1]))
             return 0
         if cmd == 'compare':
             if len(args) != 2:
@@ -298,8 +344,17 @@ def main(argv=None):
             rel = '<' if c < 0 else ('>' if c > 0 else '=')
             if as_json:
                 print(json.dumps({'ok': True, 'a': pa, 'b': pb, 'relation': rel}, ensure_ascii=False, indent=2))
+            elif c == 0:
+                print('两者是同一地址（%s）。' % pa['canonical'])
+            elif pa['kind'] == pb['kind'] and pa['area'] == pb['area']:
+                if pa['kind'] == 'iec' and address_sort_key(pa)[2] == address_sort_key(pb)[2]:
+                    lo, hi = (pa, pb) if c < 0 else (pb, pa)
+                    print(_relation_text(lo, hi))
+                else:
+                    print('%s %s %s' % (pa['canonical'], rel, pb['canonical']))
             else:
-                print('%s %s %s' % (pa['canonical'], rel, pb['canonical']))
+                lo, hi = (pa, pb) if c < 0 else (pb, pa)
+                print(_relation_text(lo, hi))
             return 0
         if cmd == 'batch':
             if not args:

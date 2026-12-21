@@ -33,6 +33,7 @@ import hashlib
 import zipfile
 import argparse
 import ast
+import tempfile
 
 # 中文 Windows 的控制台默认 GBK，打印 ✅／❌ 会抛 UnicodeEncodeError 把结论吞掉；
 # 统一按 UTF-8 输出，编不出的字符用替代符，退出码仍按检查结果给。
@@ -198,6 +199,73 @@ def ps_instance_paths(ctx):
     return out
 
 
+PS_ENTITY_HEADER = re.compile(r'^VAR_GLOBAL\s+(?:PERSISTENT(?:\s+RETAIN)?|RETAIN\s+PERSISTENT)$', re.I)
+PS_ENTITY_LINE = re.compile(r'^[A-Za-z_]\w*\.[^\s:]+\s*:(?!\s*=)\s*[^;]+;\s*$')
+PS_GEN_COMMENT = '生成持久变量的实例路径'
+
+
+@check('persistent-format', '持久变量登记对象：VAR_GLOBAL PERSISTENT RETAIN 段头、END_VAR、登记语句与生成注释完整')
+def check_persistent_format(ctx, fails, notes):
+    """持久实例路径必须包在变量段里；缺段头时逐条登记会整片编译报错。
+
+    不要求 auxiliary 注册缓存已经生成；这一项只核对工程内的登记源代码自身合法。
+    """
+    candidates = []
+    for name, seq in all_texts(ctx.objs, ctx.strings).items():
+        if any(PS_GEN_COMMENT in s or PS_ENTITY_LINE.match(s.strip()) for s in seq):
+            candidates.append((name, seq))
+    if not candidates:
+        notes.append('持久登记对象：未发现生成的持久变量登记对象，跳过格式判定')
+        return
+    for name, seq in candidates:
+        before = len(fails)
+        headers = ends = entries = comments = invalid = 0
+        outside = []
+        state = 'before'
+        for lineno, s in enumerate(seq, 1):
+            text = s.strip()
+            if not text or text.startswith('{attribute') or text.startswith('{'):
+                continue
+            if text.startswith('//'):
+                if PS_GEN_COMMENT in text:
+                    comments += 1
+                continue
+            if PS_ENTITY_HEADER.match(text):
+                headers += 1
+                if state != 'before':
+                    fails.append('%s: 持久变量段头重复或嵌套（第%d行：%s）' % (name[:8], lineno, text))
+                state = 'inside'
+                continue
+            if text == 'END_VAR':
+                ends += 1
+                if state != 'inside':
+                    fails.append('%s: END_VAR 没有对应段头（第%d行）' % (name[:8], lineno))
+                state = 'after'
+                continue
+            if PS_ENTITY_LINE.match(text):
+                if state == 'inside':
+                    entries += 1
+                else:
+                    outside.append((lineno, text))
+                continue
+            if state == 'inside':
+                invalid += 1
+                fails.append('%s: 持久变量段内有无法识别的行（第%d行：%s）' % (name[:8], lineno, text))
+        if headers == 0:
+            fails.append('%s: 缺变量段头 VAR_GLOBAL PERSISTENT RETAIN；登记必须包在变量段内' % name[:8])
+        if headers > 1:
+            fails.append('%s: 有 %d 个持久变量段头，只应有一个' % (name[:8], headers))
+        if ends != 1:
+            fails.append('%s: 持久变量段的 END_VAR 数量为 %d，应为 1' % (name[:8], ends))
+        if outside:
+            sample = '；'.join('第%d行 %s' % (n, t[:60]) for n, t in outside[:2])
+            fails.append('%s: %d 条持久登记在变量段外（%s）' % (name[:8], len(outside), sample))
+        if comments != entries:
+            fails.append('%s: 生成注释 %d 条、段内登记 %d 条，数量不一致' % (name[:8], comments, entries))
+        if len(fails) == before:
+            notes.append('%s: 持久登记段完整，%d 条登记与 %d 条生成注释一一对应' % (name[:8], entries, comments))
+
+
 def registry_groups(fields):
     """把注册表字段流按「路径 + 其后字段」分组。
     路径后面紧跟的仍是路径（说明它是上一组的库类型名，如 SM3_Basic.SMC3_PersistPosition_Data）
@@ -341,8 +409,56 @@ def check_store_format(ctx, fails, notes):
         notes.append('新增 %d 个对象，写法与软件一致' % len(added))
 
 
-@check('taskcalls', '任务对象：配置区末位的调用项数与实际调用项数一致')
+def parse_task_call_items(payload):
+    """解析任务对象 0x2A 的挂载调用列表，返回 (配置区整数, 程序名引用列表, 错误说明|None)。
+
+    0x0F 0x29 之后：每项 = <程序名引用 varint> 0x11；
+    相邻两项之间用 0x29 分隔；最后一项的 0x11 后直接是结束符 0x00。
+    删除最后一项时，它前面的 0x29 分隔符必须一起删掉；只删项、把 0x29 留在
+    最后一项与 0x00 之间，会变成「悬空分隔符」，计数看似对得上，LeadSys 却会
+    在加载任务配置时报错（EtherCAT任务整条变红叉）。
+    """
+    vals, j = [], 2
+    while j < len(payload) - 1 and not (payload[j] == 0x0F and payload[j + 1] == 0x29):
+        try:
+            v, j = q.read_varint(payload, j)
+        except Exception:
+            return vals, [], '配置区 varint 截断'
+        vals.append(v)
+    if j >= len(payload) - 1:
+        return vals, [], '找不到调用列表起点 0F 29'
+    k, items = j + 2, []
+    if k < len(payload) and payload[k] == 0x00:
+        return vals, items, None
+    while True:
+        if k >= len(payload):
+            return vals, items, '调用列表缺少结束符 00'
+        try:
+            ref, nk = q.read_varint(payload, k)
+        except Exception:
+            return vals, items, '第 %d 项程序名引用不可读' % (len(items) + 1)
+        if nk >= len(payload) or payload[nk] != 0x11:
+            got = ('文件末尾' if nk >= len(payload) else '0x%02X' % payload[nk])
+            return vals, items, '第 %d 项程序名引用后应为 0x11，实际为 %s（列表结构错位）' % (len(items) + 1, got)
+        items.append(ref)
+        if nk + 1 >= len(payload):
+            return vals, items, '第 %d 项后缺少分隔符或结束符' % len(items)
+        sep = payload[nk + 1]
+        if sep == 0x00:
+            break
+        if sep != 0x29:
+            return vals, items, '第 %d 项后应为分隔符 0x29 或结束符 00，实际为 0x%02X' % (len(items), sep)
+        if nk + 2 >= len(payload):
+            return vals, items, '第 %d 项后的 0x29 是悬空分隔符（后面没有下一项）' % len(items)
+        if payload[nk + 2] == 0x00:
+            return vals, items, '第 %d 项后 0x29 是悬空分隔符（分隔符后直接就是结束符 00）：删项时没把前一项的 0x29 一起删掉' % len(items)
+        k = nk + 2
+    return vals, items, None
+
+
+@check('taskcalls', '任务对象：调用列表结构合法（0x29 分隔、末项后直接 00），且配置区末位的调用项数与实际项数一致')
 def check_task_calls(ctx, fails, notes):
+    bad_before = len(fails)
     seen = 0
     for name, payload, parsed in ctx.objs:
         if not payload or payload[0] != 0x0F:
@@ -354,28 +470,26 @@ def check_task_calls(ctx, fails, notes):
         if t != 0x2A:
             continue
         seen += 1
-        vals, j = [], i
-        while j < len(payload) - 1 and not (payload[j] == 0x0F and payload[j + 1] == 0x29):
-            v, j = q.read_varint(payload, j)
-            vals.append(v)
-        if j >= len(payload) - 1:
-            fails.append('%s: 任务对象找不到调用列表起点' % name[:8])
+        vals, items, err = parse_task_call_items(payload)
+        if err:
+            fails.append('%s: 任务调用列表损坏——%s' % (name[:8], err))
             continue
-        k, cnt = j + 2, 0
-        while k < len(payload) and payload[k] != 0:
-            try:
-                _, nk = q.read_varint(payload, k)
-            except Exception:
-                break
-            if nk + 1 >= len(payload) or payload[nk] != 0x11:
-                break
-            cnt += 1
-            k = nk + 2
+        for pos, ref in enumerate(items, 1):
+            if ref >= len(ctx.strings):
+                fails.append('%s: 任务调用列表第 %d 项引用了越界字符串下标 %d' % (name[:8], pos, ref))
+                continue
+            raw = ctx.strings[ref]
+            text = (raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+            if not text:
+                fails.append('%s: 任务调用列表第 %d 项引用了空字符串下标 %d' % (name[:8], pos, ref))
+        cnt = len(items)
         if vals and vals[-1] != cnt:
-            fails.append('%s: 配置区末值 %d ≠ 实际调用项 %d（增删挂载程序后没同步）'
+            fails.append('%s: 配置区末值 %d ≠ 实际调用项 %d（增删挂载程序后没同步或列表结构错位）'
                          % (name[:8], vals[-1], cnt))
-    if seen:
-        notes.append('任务对象 %d 个，调用项与计数已核对' % seen)
+    if seen and len(fails) == bad_before:
+        notes.append('任务对象 %d 个，调用列表结构、分隔/结束符与项数已逐项核对' % seen)
+    elif seen:
+        notes.append('任务对象 %d 个，其中 %d 处调用列表结构或项数不过' % (seen, len(fails) - bad_before))
 
 
 @check('orphans', '删除残留：任务挂载的程序、声明用的自定义类型都在工程里存在')
@@ -1139,6 +1253,39 @@ def check_zip_format(ctx, fails, notes):
     changed = [n for n in cnames if n in bb and ctx.blobs.get(n) != bb[n]]
     notes.append('与基线字节不同的条目 %d 个：%s'
                  % (len(changed), '、'.join(changed[:8]) if changed else '无'))
+
+
+@check('openable', '软件实开标记：必须由编辑器真实打开当前内容通过并登记 openable=true；缺失、false 或不匹配即不过')
+def check_openable(ctx, fails, notes):
+    """软件自己打开通过的硬标记，静态结构通过不能代替。
+
+    通过标记由 codesys-open-check 在真实打开成功后写入：按被检文件的 SHA-256 命名，
+    内容含 openable:true。文件内容一变哈希就变，旧标记自动失效；打开失败会撤掉同内容标记。
+    失败时先查清真实报错并修复，再把通用判据同时补进规范与检查表。
+    """
+    with open(ctx.path, 'rb') as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    base = os.environ.get('DSH_OPENCHECK_DIR')
+    if not base:
+        home = os.environ.get('DSH_HOME')
+        base = os.path.join(home, 'open-check') if home else os.path.join(tempfile.gettempdir(), 'dsh-opencheck')
+    marker = os.path.join(base, digest + '.json')
+    if not os.path.isfile(marker):
+        fails.append('尚无软件实开通过标记（openable 不为 true）：先运行 codesys-open-check 实开当前改后工程；打不开就查原因修好再重检')
+        return
+    try:
+        with open(marker, encoding='utf-8-sig') as f:
+            flag = json.load(f)
+    except Exception as e:
+        fails.append('软件实开标记读不了：%s' % e)
+        return
+    if flag.get('openable') is not True:
+        fails.append('软件实开标记 openable 不为 true：未通过真实打开检查')
+        return
+    if str(flag.get('sha256', '')).lower() != digest:
+        fails.append('软件实开标记与当前工程内容不匹配：该标记不能给当前内容作保')
+        return
+    notes.append('软件实开标记：openable=true（%s）' % (flag.get('checkedAt') or '已登记'))
 
 
 def load_extra(path):
