@@ -1,15 +1,11 @@
 #!/usr/bin/env node
 /**
- * smart-ladder-auto.mjs —— .smart 工程 → 盒式文字梯形图（自动出图）
+ * smart-ladder-auto.mjs —— .smart 工程 → 文字梯形图（自动出图）
  *
- * 链路：spawn smart-lad.mjs 拿每块每网络的 LAD 指令序列（LD/A/O/AN/ON/EU/ED/LPS/LRD/LPP/=/S/R + 比较触点 + [盒] 占位）
- *      → 折叠成 lad-branches 的支路 spec（母线 + 多支路 + 盒 + 线圈）
- *      → spawn lad-branches.mjs 渲染（版式单一正文在它那里，这里不复制渲染逻辑）
+ * 现行主路：直接调 smart-native-lad.mjs 读原生 LAD 单元（行列、触点类型、竖线、盒实参）出图。
+ * 不再把编译侧指令记录折成支路——旧折法遇到并联/多分支会失真（曾把公共允许条件拆成独立支路）。
  *
- * V1 边界（诚实声明）：
- *   · 支持主形态：母线触点(LD) + 串/并联触点 + 边沿 + 比较触点 + S/R/=/线圈 + 单层 LPS/LRD/LPP 支路；
- *   · 指令盒（TON/CTU/CALL 等无法从元件记录拿实参的）画占位框（BOX#位次），实参用 smart-box-pins 查；
- *   · 嵌套 LPS（栈深>2）、ALD/OLD 复杂栈运算按原样标注，不猜。
+ * 下面保留 parseLadText/netToSpec 仅供旧 pack-ladder.mjs 取平铺序列，不是自动出图入口。
  */
 
 import { execFile } from 'node:child_process'
@@ -18,6 +14,7 @@ import { writeFileSync, readFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { renderSmartLadder } from './smart-native-lad.mjs'
 
 const pExecFile = promisify(execFile)
 
@@ -148,29 +145,18 @@ async function renderNet(spec) {
   return stdout.replace(/\s+$/, '')
 }
 
-/** 主入口：工程文件 + 块名（可选网络号）→ 文字梯形图 */
+/**
+ * 主入口：工程文件 + 块名（可选原生网络号）→ 文字梯形图。
+ * 只走原生 LAD 单元；版本不支持/块读不了/网络含多行库调用盒时明确报「未校验」，不退回旧平铺折法。
+ */
 export async function autoLadder({ file, block, net, title }) {
-  const { stdout } = await pExecFile(process.execPath, [SMART_LAD, file, ...(block ? [block] : [])], {
-    encoding: 'utf8', maxBuffer: 32 << 20,
+  const r = renderSmartLadder(file, {
+    block,
+    net,
+    title: title ?? `${block ? String(block).trim() + ' · ' : '西门子 .smart · '}原生 LAD 文字梯形图`,
   })
-  const blocks = parseLadText(stdout)
-  if (!blocks.length) throw new Error(`smart-lad 没解析出块：${file}`)
-  const picked = block ? blocks.find((b) => b.name === block) : blocks[0]
-  if (!picked) throw new Error(`没找到块「${block}」，现有：${blocks.map((b) => b.name).join('、')}`)
-
-  const parts = [title ?? `${picked.name} · 盒式梯形图（自动生成）`, '']
-  let count = 0
-  for (const n of picked.nets) {
-    if (net && n.no !== Number(net)) continue
-    if (!n.ins.length) continue
-    const spec = netToSpec(n.no, n.ins)
-    if (!spec.rows.length) continue
-    parts.push(await renderNet(spec), '')
-    count++
-  }
-  if (!count) throw new Error('该块没有可渲染的网络')
-  const note = '说明：BOX#n＝指令盒占位（实参用 smart-box-pins 按位次/区间查）；比较触点两操作数内联标注。'
-  return parts.join('\n') + '\n' + note + '\n'
+  if (!r.ok) throw new Error(r.text)
+  return r.text
 }
 
 /* CLI：node smart-ladder-auto.mjs <工程.smart> [块名] [网络号] [输出.txt] */

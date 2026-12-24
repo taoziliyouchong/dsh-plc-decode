@@ -126,6 +126,14 @@ function checkRegistrations() {
   }
   if (!commands.has('dvp-edit-check')) fail('缺改后命令 dvp-edit-check')
 
+  // SMART 原生出图接线：smart-lad 切到原生模块，不再退回旧平铺脚本
+  const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
+  const nativeMod = join(pkgRoot, 'assets', 'smart-native-lad.mjs')
+  if (!existsSync(nativeMod)) fail('缺 assets/smart-native-lad.mjs')
+  else pass('assets/smart-native-lad.mjs 存在')
+  if (!String(tools.get('smart-lad')?.description || '').includes('原生 LAD')) fail('smart-lad 描述未切到原生 LAD 口径')
+  else pass('smart-lad 描述为原生 LAD 口径')
+
   // DVP 专项工具必须全在：一个问一件事，少了就等于退回整份报告。
   const DVP_TOOLS = ['dvp-structure', 'dvp-nets', 'dvp-device-usage', 'dvp-free-space', 'dvp-diff']
   for (const name of DVP_TOOLS) {
@@ -170,6 +178,25 @@ async function checkDecode(fileArg) {
     const index = join(outDir, INDEX_FILES[kind] ?? '00-索引.md')
     if (existsSync(index)) pass(`解码 ${fileArg}（${kind}，${seconds}s），产物入口 ${INDEX_FILES[kind]}`)
     else fail(`解码完成但缺产物入口：${index}\n${value?.text ?? ''}`)
+    if (kind === 'smart') {
+      const ladPath = join(outDir, '程序.lad')
+      const tsvPath = join(outDir, '元素记录.tsv')
+      const lad = existsSync(ladPath) ? readFileSync(ladPath, 'utf8') : ''
+      const tsv = existsSync(tsvPath) ? readFileSync(tsvPath, 'utf8') : ''
+      const tsvLines = tsv.split(/\r?\n/).filter((l) => l.trim() !== '')
+      if (tsvLines[0] !== '块\t网络\t指令\t操作数') fail('SMART 元素记录.tsv 表头不是 块/网络/指令/操作数')
+      const idxLines = Math.max(0, tsvLines.length - 1)
+      if (idxLines > 0) {
+        if (!lad.includes('## ') || !lad.includes('Network ')) fail('SMART 有索引流但 程序.lad 缺块/网络标题')
+        for (const f of ['速读.md', '地址索引.csv', '程序速览.md']) {
+          if (!existsSync(join(outDir, f))) fail('SMART 解码后缺派生产物：' + f)
+        }
+        if (!lad.includes('## ') || !lad.includes('Network ')) fail('SMART 有索引流但 程序.lad 缺块/网络标题')
+        const chk = spawnSync('python', ['-B', join(dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'codesys-tools', 'smart_context.py'), outDir, '--check'], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONIOENCODING: 'utf-8' } })
+        if (chk.status !== 0) fail('smart_context.py --check 未通过：' + (chk.stderr || chk.stdout || '').slice(0, 500))
+        else pass(`SMART 原生 程序.lad 与语义索引一致（索引项 ${idxLines}，smart_context --check 通过）`)
+      } else pass('SMART 本工程未出原生索引流（未校验形态已明示），跳过索引一致性核对')
+    }
   } catch (error) {
     fail(`解码失败：${error.message}`)
   } finally {

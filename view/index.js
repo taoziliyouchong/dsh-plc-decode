@@ -604,7 +604,7 @@ export function buildSmartSpeedView(outDir, projectPath) {
   const parts = [
     `# ${basename(projectPath)} 程序速览`,
     '',
-    `- 块数: ${names.length}（正文照搬解码产物的程序.lad：按块与网络列 LAD 指令序列）`,
+    `- 块数: ${names.length}（正文照搬解码产物的程序.lad：按原生 LAD 单元还原的文字梯形图，网络号＝工程编号）`,
     '',
     '## 块清单',
     '',

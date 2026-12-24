@@ -2,34 +2,19 @@
 //
 // 一份数据一处落，按读者分三路：
 //   · 目录件：00-目录.md（块表＋怎么查＋文件清单）——AI 只先读这一份
-//   · AI 件：程序.lad（网络级逻辑）、元素记录.tsv（块内序号＋指令＋操作数）、
+//   · AI 件：程序.lad（原生 LAD 文字梯形图）、元素记录.tsv（原生单元派生的索引流）、
 //            符号地址.tsv（用户变量/系统符号/子程序参数合并一张表）、分析.md（算出来的部分）
-//   · 人看件：梯形图在对话里按需出，本目录不存图
+//   · 文字梯形图：程序.lad 直接落盘原生 LAD 文字图，也可按块／网络现出
 //   · 机器件：记录.json、字符串全录.txt（兄弟工具按这两个名字认已解码目录）
 //
 // 合并：块级操作数流.tsv 与元素记录.tsv 信息重叠（后者有序号即可）；
 // 符号.tsv 与子程序接口.tsv 都是「名字↔地址」，并成 符号地址.tsv；解码报告.md 降为指路页。
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
+import { buildSmartNativeArtifacts } from './smart-native-lad.mjs'
 const B = (s) => Buffer.byteLength(s, 'utf8')
 const off4 = (o) => String(o || '').replace(/^0x/, '').toUpperCase()
 const num = (n) => Number(n || 0).toLocaleString('en-US')
-
-/** LAD 指令序列压成 AI 件：去掉 smart-lad 的 # 注释行，块标题压成 ## */
-export function compactLad(raw) {
-  let t = raw
-    .split('\n')
-    .filter(ln => !ln.startsWith('# '))
-    .join('\n')
-    .replace(/^## 块：/gm, '## ')
-    .replace(/[ \t]+$/gm, '')
-  return '# LAD 指令序列：LD/A/O/AN/ON 触点、EU/ED 边沿、LPS/LRD/LPP 并联支路、=/S/R 线圈、比较带第二操作数\n'
-    + '# 地址后的〔…〕是该地址的符号名，读程序先看名字再看地址；指令盒与子程序调用已带实参（常数按出现顺序排在地址之后），与触点/线圈按文件顺序混排\n\n' + t.trimStart()
-}
 
 /** 从原报告里切出「算出来的」分析节（记录类的 2 与 2.5 不要——那是记录的第二遍） */
 export function sliceAnalysis(reportText) {
@@ -142,40 +127,28 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   const anaTxt = sliceAnalysis(reportText)
   fs.writeFileSync(path.join(out, '分析.md'), anaTxt, 'utf8')
 
-  // ── AI 件：程序.lad（网络级逻辑）──
+  // ── AI 件：程序.lad（拓扑保真）＋ 元素记录.tsv（地址索引用）──
+  // 2026-12-24：程序.lad 只收原生 LAD 单元还原的文字梯形图（行列/类型/竖线/实参），不再用编译侧平铺指令折图。
+  // 元素记录改为原生单元派生的「块 网络 指令 操作数」索引流：只供速读/地址索引统计读写角色，不表达并联拓扑。
+  // 记录.json 仍是旧版原始索引（兄弟工具按字段用），与程序.lad、元素记录分开标明，互不冒充。
+  let native = null
+  try { native = buildSmartNativeArtifacts(smartPath) } catch (e) { native = { ok: false, reason: String(e?.message || e), ladText: '', indexRows: [], verified: [], issues: [] } }
   let ladTxt = ''
-  try {
-    ladTxt = compactLad(execFileSync(process.execPath, [path.join(HERE, 'smart-lad.mjs'), smartPath], { encoding: 'utf8', maxBuffer: 64 << 20, timeout: 180000 }))
-  } catch (e) { ladTxt = '' }
-  if (ladTxt) fs.writeFileSync(path.join(out, '程序.lad'), ladTxt, 'utf8')
-  // 元素记录.tsv 与 程序.lad 同一套：从已校验的梯形图指令序列落表，不再把模板头/引脚续段当独立指令。
-  // 记录.json 仍是旧版原始索引（兄弟工具按它的字段用），两者口径不同，目录里分别标明。
-  if (ladTxt) {
+  let nativeNote = ''
+  if (native.ok) {
+    ladTxt = native.ladText
+    fs.writeFileSync(path.join(out, '程序.lad'), ladTxt, 'utf8')
     const cleanRows = ['块\t网络\t指令\t操作数']
-    let blk = '', net = ''
-    for (const ln of ladTxt.split('\n')) {
-      const h = /^## (.+)$/.exec(ln)
-      if (h) { blk = h[1].trim(); net = ''; continue }
-      const nn = /^Network (\d+)$/.exec(ln)
-      if (nn) { net = nn[1]; continue }
-      if (!blk || !net || !ln.trim() || ln.startsWith('#')) continue
-      const m = /^(\S+)\s*(.*)$/.exec(ln.trim())
-      if (m) cleanRows.push(`${blk}\t${net}\t${m[1]}\t${m[2] || ''}`)
-    }
+    for (const r of native.indexRows) cleanRows.push(`${r.block}\t${r.net}\t${r.op}\t${r.rest || ''}`)
     recTxt = cleanRows.join('\n') + '\n'
     fs.writeFileSync(path.join(out, '元素记录.tsv'), recTxt, 'utf8')
+  } else {
+    nativeNote = `原生 LAD 文字图未生成（${native.reason}），程序.lad 仅留未校验说明`
+    fs.writeFileSync(path.join(out, '程序.lad'), `# ${nativeNote}\n`, 'utf8')
   }
-
-  // ── 网络数：从 程序.lad 数 ──
+  // ── 网络数：原生可读块用工程原生网络总数（含空网络编号）；未校验块不给数 ──
   const netOf = {}
-  if (ladTxt) {
-    let cur = null
-    for (const ln of ladTxt.split('\n')) {
-      const m = /^## (.+)$/.exec(ln)
-      if (m) { cur = m[1].trim(); netOf[cur] = 0; continue }
-      if (cur && /^Network \d+/.test(ln)) netOf[cur]++
-    }
-  }
+  if (native.ok) for (const v of native.verified) netOf[v.name] = v.networks
   const statOf = new Map((blockStats || []).map((s) => [s.name, s]))
   const sizeOf = (p) => { try { return B(fs.readFileSync(path.join(out, p), 'utf8')) } catch { return 0 } }
 
@@ -184,7 +157,15 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   dir += `- 源文件: ${fingerprint.file} ${num(fingerprint.size)} B ${fingerprint.mtime}（用前核指纹，不一致＝已过期）\n`
   dir += `- 规模: 块 ${blocks.length} / 元素 ${records.length} / 用户变量 ${(userSyms || []).length} / 系统符号 ${(sysSyms || []).length} / 子程序参数 ${ifaceCount}\n`
   if (version) dir += `- 文档版本: ${version}${container ? `；容器: ${container}` : ''}\n`
-  dir += `\n## 块\n\n| 块 | 网络 | 元素 | 子程序参数 | 被调用 |\n|---|---|---|---|---|\n`
+  const unverifiedBlocks = blocks.filter(b => netOf[b] === undefined)
+  if (native.ok) {
+    dir += `- 原生 LAD 文字图：已从原生单元还原 ${native.verified.length} 块；网络号＝工程编号（从 1 起，空网络保留编号、整块出图时省略空网络）\n`
+    if (unverifiedBlocks.length) dir += `- 原生 LAD 未校验块：${unverifiedBlocks.join('、')}（库块或版本不支持；程序.lad 与元素记录不含这些块）\n`
+    if (native.issues?.length) dir += `- 原生 LAD 未出图网络（多行库调用盒，拓扑未校验，不出文字图；地址索引仍收其中已识别的读写）：${native.issues.map(x => String(x).replace(/:.*$/, '')).join('、')}\n`
+  } else {
+    dir += `- 原生 LAD 未校验：${native.reason}；程序.lad 只有未校验说明，不拿旧平铺序列画图\n`
+  }
+  dir += `\n## 块\n\n| 块 | 原生网络数 | 元素 | 子程序参数 | 被调用 |\n|---|---|---|---|---|\n`
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i]
     const st = statOf.get(b) || {}
@@ -193,28 +174,29 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
     dir += `| ${b} | ${nets} | ${ranges[i].n} | ${ifs} | ${st.calls ?? '—'} |\n`
   }
   dir += `\n## 怎么查（按问题挑一条，别整份读文件）\n\n`
-  dir += `- 某地址谁写谁读 → \`smart-ladder-elements\` addr=VD20（一批用逗号）\n`
-  dir += `- 某块某网络的梯形图 → \`ladder-auto\` block=<块名> net=<网络号>\n`
-  dir += `- 某块的指令序列（串并联/边沿/比较）→ \`smart-lad\` block=<块名> net=<网络号>\n`
+  dir += `- **AI 先读 速读.md**：地址读写定位导航（由 语义索引.json 派生）；只回答谁写谁读、在哪个网络，拓扑与触点极性以程序.lad为准\n`
+  dir += `- 某地址谁写谁读 → \`smart-ladder-elements\` addr=VD20（一批用逗号）；定位点在元素记录.tsv/地址索引.csv\n`
+  dir += `- 看某块某网络的串并联、分支、边沿、盒实参 → \`ladder-auto\` 或 \`smart-lad\`，block=<块名> net=<原生网络号>；或直接读程序.lad 对应 Network\n`
+  dir += `- 读拓扑只看程序.lad或上面两个工具；元素记录.tsv是原生单元派生的地址索引指令流，不用于讲并联结构\n`
   dir += `- 子程序内部结构（参数/盒链/调用点）→ \`smart-pou-structure\` pou=<块名>\n`
   dir += `- 地址规划与空闲段 → \`smart-free-space\`；地址冲突体检 → \`smart-conflict\`\n`
   dir += `- 字节级核对（排查用，出偏移）→ \`smart-net-trace\` / \`smart-box-pins\`\n`
   dir += `\n## 文件（要什么读什么）\n\n| 文件 | 大小 | 用途 | 读不读 |\n|---|---|---|---|\n`
-  if (ladTxt) dir += `| 程序.lad | ${num(sizeOf('程序.lad'))} B | 按块分段的网络级逻辑 | 要逻辑时读，按 ## 块名定位 |\n`
-  dir += `| 元素记录.tsv | ${num(B(recTxt))} B | 块\\t网络\\t指令\\t操作数（与程序.lad同一套已去重结果） | 按块 grep，不要整份读 |\n`
+  if (ladTxt) dir += `| 程序.lad | ${num(sizeOf('程序.lad'))} B | 原生 LAD 文字梯形图：逐块逐网络还原真实串并联/多分支/触点极性/盒实参 | 讲逻辑、讲拓扑读它，按 ## 块名与 Network 原生号定位 |\n`
+  dir += `| 元素记录.tsv | ${num(B(recTxt))} B | 原生单元派生的索引流：块\\t网络\\t指令\\t操作数；只供速读/地址索引统计读写角色 | 查地址、查读写点用；不用于讲并联拓扑 |\n`
   dir += `| 符号地址.tsv | ${num(B(symTxt))} B | 名字↔地址（含子程序参数） | grep 名字 |\n`
   dir += `| 分析.md | ${num(B(anaTxt))} B | 信号流/空闲段/静态体检等算出来的结论 | 要结论时读 |\n`
   dir += `| 记录.json | ${num(sizeOf('记录.json'))} B | 旧版原始记录索引（含模板头/引脚续段，供兄弟工具按字段取；不是指令清单） | AI 不读 |\n`
   dir += `| 字符串全录.txt | ${num(sizeOf('字符串全录.txt'))} B | 工程内全部可读串 | 查关键词时才 grep |\n`
-  dir += `\n梯形图不落盘，在对话里出（ladder-auto，可指定块与网络）。\n`
+  dir += `\n讲某一段时也可用 ladder-auto / smart-lad 现出对应网络；整份拓扑在程序.lad。\n`
   fs.writeFileSync(path.join(out, '00-目录.md'), dir, 'utf8')
 
   // ── 指路页：保留 解码报告.md 这个名字（兄弟工具按它认目录），内容只留指路 ──
   let nav = `# ${projName || '(未命名)'} · 解码产物\n\n`
   nav += `- 源文件指纹: ${fingerprint.file} ${num(fingerprint.size)} B / ${fingerprint.mtime}（用前先核对；不一致＝已过期）\n`
   nav += `- **先读 00-目录.md**（块表＋怎么查＋文件清单）；本页只是指路，已不再写全量报告。\n`
-  nav += `- 文件：程序.lad（逻辑）／元素记录.tsv（与程序.lad同套的块-网络-指令-操作数表）／符号地址.tsv（名字↔地址）／分析.md（结论）／记录.json（旧版原始索引，仅供兄弟工具）／字符串全录.txt（检索）\n`
-  nav += `- 梯形图不落盘，在对话里出。\n`
+  nav += `- 文件：程序.lad（原生 LAD 文字梯形图：看串并联拓扑与触点极性）／元素记录.tsv（原生单元派生的索引指令流，只供读写定位、不表达拓扑）／符号地址.tsv（名字↔地址）／分析.md（结论）／记录.json（旧版原始索引，仅供兄弟工具）／字符串全录.txt（检索）\n`
+  nav += `- 原生 LAD 未校验的块或网络在 00-目录.md 明示，不出文字图。\n`
   fs.writeFileSync(path.join(out, '解码报告.md'), nav, 'utf8')
 
   const sizes = {

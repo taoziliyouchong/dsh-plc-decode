@@ -694,8 +694,8 @@ function legacyBuildSmartQuickRead(outDir, projectPath) {
 }
 
 /**
- * 西门子 S7-200 SMART 语义导航：读 程序.lad（缺失时用 元素记录.tsv）和 符号地址.tsv，
- * 生成一份 语义索引.json，再派生 速读.md 与 地址索引.csv；同步修 00-目录.md 的读法口径。
+ * 西门子 S7-200 SMART 地址读写导航：读 元素记录.tsv（原生单元派生的索引流）与 符号地址.tsv 生成 语义索引.json，
+ * 再派生 速读.md 与 地址索引.csv（只供地址读写定位，不表达拓扑；00-目录.md 由 decode-pack.mjs 一次写全）。
  */
 export function buildSmartQuickRead(outDir, projectPath) {
   const symText = readText(join(outDir, '符号地址.tsv'))
@@ -709,35 +709,59 @@ export function buildSmartQuickRead(outDir, projectPath) {
     if (name && addr) nameToAddr.set(name, addr)
   }
   const lad = readText(join(outDir, '程序.lad'))
+  const elements = readText(join(outDir, '元素记录.tsv'))
+  const elemLines = elements.split(/\r?\n/)
   let blocks = []
-  let source = '程序.lad'
-  if (lad !== '') {
-    blocks = parseLadBlocks(lad)
-    for (const b of blocks) {
-      if (b.nets.length === 0 && b.lines.some(x => x.trim() !== '')) b.nets.push({ n: null, lines: b.lines.filter(x => x.trim() !== '') })
-    }
-  } else {
-    source = '元素记录.tsv'
-    const raw = []
-    for (const line of readText(join(outDir, '元素记录.tsv')).split(/\r?\n/)) {
-      if (line.trim() === '' || /^块\t/.test(line)) continue
+  let source = ''
+  // 2026-12-24 起：程序.lad 是原生 LAD 文字梯形图（给人/AI 看拓扑），不再拿来切指令；
+  // 语义索引/地址索引只吃「元素记录.tsv」里由原生单元派生的平铺索引流（块 网络 指令 操作数）。
+  if (elemLines[0] === '块\t网络\t指令\t操作数') {
+    source = '元素记录.tsv（原生 LAD 单元派生索引）'
+    const bm = new Map()
+    for (const line of elemLines.slice(1)) {
+      if (line.trim() === '') continue
       const cols = line.split('\t')
       if (cols.length < 3) continue
       const block = (cols[0] || '').trim()
       const net = Number((cols[1] || '').trim()) || null
       const code = `${(cols[2] || '').trim()} ${(cols[3] || '').trim()}`.trim()
-      if (block !== '' && code !== '') raw.push({ block, net, code })
+      if (block === '' || code === '') continue
+      let b = bm.get(block)
+      if (!b) { b = { name: block, lines: [], nets: [] }; bm.set(block, b); blocks.push(b) }
+      let n = b.nets.find(x => x.n === net)
+      if (!n) { n = { n: net, lines: [] }; b.nets.push(n) }
+      n.lines.push(code)
     }
-    const bm = new Map()
-    for (const e of raw) {
-      let b = bm.get(e.block)
-      if (!b) { b = { name: e.block, lines: [], nets: [] }; bm.set(e.block, b); blocks.push(b) }
-      let n = b.nets.find(x => x.n === e.net)
-      if (!n) { n = { n: e.net, lines: [] }; b.nets.push(n) }
-      n.lines.push(e.code)
+  } else {
+    // 兼容旧归档（本次改版前解出的产物）：旧 程序.lad 是平铺指令流。新解码不会再走这一支。
+    source = lad !== '' && lad.trim().startsWith('# LAD 指令序列') ? '旧版程序.lad（平铺，仅兼容）' : '元素记录.tsv（旧版索引）'
+    if (lad !== '' && !lad.includes('原生 LAD 文字梯形图')) {
+      blocks = parseLadBlocks(lad)
+      for (const b of blocks) {
+        if (b.nets.length === 0 && b.lines.some(x => x.trim() !== '')) b.nets.push({ n: null, lines: b.lines.filter(x => x.trim() !== '') })
+      }
+    } else {
+      const raw = []
+      for (const line of elemLines) {
+        if (line.trim() === '' || /^块\t/.test(line)) continue
+        const cols = line.split('\t')
+        if (cols.length < 3) continue
+        const block = (cols[0] || '').trim()
+        const net = Number((cols[1] || '').trim()) || null
+        const code = `${(cols[2] || '').trim()} ${(cols[3] || '').trim()}`.trim()
+        if (block !== '' && code !== '') raw.push({ block, net, code })
+      }
+      const bm = new Map()
+      for (const e of raw) {
+        let b = bm.get(e.block)
+        if (!b) { b = { name: e.block, lines: [], nets: [] }; bm.set(e.block, b); blocks.push(b) }
+        let n = b.nets.find(x => x.n === e.net)
+        if (!n) { n = { n: e.net, lines: [] }; b.nets.push(n) }
+        n.lines.push(e.code)
+      }
     }
   }
-  if (blocks.length === 0) return { ok: false, text: '没有 程序.lad 或 元素记录.tsv，SMART 速读层没生成' }
+  if (blocks.length === 0) return { ok: false, text: '没有 元素记录.tsv 的索引指令流或旧版 程序.lad，SMART 速读层没生成' }
   const readOp = (op) => /^(LD|LDI?|A|AN|O|ON|OR|ORI|NOT)$/i.test(op) || /^(LDB|LDW|LDD|AB|AW|AD|OB|OW|OD|AI|AO|AC)(<=|>=|<>|=|<|>)$/i.test(op)
   const contactNoise = (op) => /^(LPS|LRD|LPP|EU|ED|NOP)$/i.test(op)
   const mathBox = /^(MOV|MUL|DIV|ADD|SUB|INC|DEC|SHL|SHR|ROL|ROR|WAND|WOR|WXOR|TOD|BCD|I_B|B_I|I_DI|D_I|I_R|R_I|DI_R|R_D|ROUND|TRUNC|CEIL|FLOOR)/i
@@ -844,14 +868,14 @@ export function buildSmartQuickRead(outDir, projectPath) {
   const listCell = (arr) => { const shown = arr.slice(0, 8).map(labelOf).join('、'); return (shown || '-') + (arr.length > 8 ? ` …共${arr.length}` : '') }
   const md = [
     `# ${basename(projectPath)} 速读（西门子S7-200 SMART语义导航）`, '',
-    `- 范围：${blocksOut.length} 块 / ${blocksOut.reduce((n, b) => n + b.nets.length, 0)} 个网络 / ${totalInstr} 条指令；来源 ${source}。`,
-    '- **AI 先读 速读.md**：每块/网络一行给主要动作、写地址、读地址；写读地址带符号表短名。',
-    '- 要某网络逐条指令：`smart_context.py <解码目录> --network <块名> --net <网络号>` 或 `--block <块名>`；查地址谁写谁读：`--address <地址>`；查符号：`--symbol <符号名>`。',
-    '- `语义索引.json` 收逐条指令、写读点与符号表；`地址索引.csv` 由它派生；`程序.lad`、`元素记录.tsv`仍是原始核对件，`程序速览.md`是右侧栏阅读件。', '',
+    `- 范围（地址读写索引）：${blocksOut.length} 块 / ${blocksOut.reduce((n, b) => n + b.nets.length, 0)} 个有指令的网络 / ${totalInstr} 条索引项；来源 ${source}。`,
+    '- **用途边界**：本表只做地址读写定位；它由原生单元派生的平铺索引流统计，**不表达串并联、多分支、触点极性**。讲逻辑、讲拓扑读 `程序.lad`（原生 LAD 文字梯形图），或按网络取 `ladder-auto` / `smart-lad`。',
+    '- 要某网络的索引项：`smart_context.py <解码目录> --network <块名> --net <原生网络号>` 或 `--block <块名>`；查地址谁写谁读：`--address <地址>`；查符号：`--symbol <符号名>`。',
+    '- `语义索引.json` 收索引指令、写读点与符号表；`地址索引.csv` 由它派生；两者都只服务读写定位。`元素记录.tsv`是这份索引的来源表，不是梯形图。', '',
     '| 块/网络 | 主要动作 | 写 | 读 |', '|---|---|---|---|',
   ]
   for (const b of blocksOut) for (const n of b.nets) md.push(`| ${mdCell(n.title)} | ${mdCell(n.actions)} | ${mdCell(listCell(n.writes))} | ${mdCell(listCell(n.reads))} |`)
-  md.push('', '## 边界', '', '- 触点/比较只读；线圈、置位/复位、定时器/计数器与算术指令盒按 IN 读、OUT 写判定；识别不了的指令只标在指令的 unknown 与地址索引的 `?`，不冒充已定读写。符号以 `符号地址.tsv` 为准，未命名地址只给地址。', '')
+  md.push('', '## 边界', '', '- 本表是地址读写索引，不是梯形图：平铺索引流不保留串并联与多分支。讲拓扑以 `程序.lad` 或 `ladder-auto`/`smart-lad` 的原生 LAD 文字图为准，且其中标「未校验」的网络不出图。', '- 触点/比较只读；线圈、置位/复位、定时器/计数器与算术指令盒按 IN 读、OUT 写判定；识别不了的指令只标在指令的 unknown 与地址索引的 `?`，不冒充已定读写。符号以 `符号地址.tsv` 为准，未命名地址只给地址。', '')
   writeFileSync(join(outDir, QUICKREAD_NAME), `${md.join('\n')}\n`, 'utf8')
   const csv = ['地址,名称,类型,读写,写于,读于,涉及单元,备注']
   const refs = (arr) => { const v = arr.map(r => `${r.block} N${r.net ?? '-'}#${r.index}`); return v.length > 10 ? `${v.slice(0, 10).join(' ')} 等${v.length}处` : v.join(' ') }
@@ -863,27 +887,7 @@ export function buildSmartQuickRead(outDir, projectPath) {
     csv.push([s.address, s.comment || '-', s.type, role, refs(s.writes), refs(s.reads), where, '写于/读于＝块 网络#该网络第几条指令；未识别指令不判角色'].map(csvCell).join(','))
   }
   writeFileSync(join(outDir, ADDRESS_INDEX_NAME), `\ufeff${csv.join('\r\n')}\r\n`, 'utf8')
-  const cat = join(outDir, '00-目录.md')
-  if (existsSync(cat)) {
-    let txt = readFileSync(cat, 'utf8')
-    const block = ['## 怎么查（按问题挑一条，别整份读文件）', '',
-      '- **AI 先读 速读.md**：每块/网络一行给主要动作、写读地址及符号短名；再按需用 `python smart_context.py <解码目录> --network 块 --net N` 或 `--address 地址`。',
-      '- 某地址谁写谁读 → `smart_context.py <解码目录> --address <地址>` 或 `--symbol <符号名>`；地址总表仍可看 `地址索引.csv`。',
-      '- 某网络梯形图/指令序列 → `ladder-auto` 或 `smart-lad`（block、net）；子程序结构 → `smart-pou-structure`。',
-      '- 地址规划/冲突 → `smart-free-space`、`smart-conflict`；原始核对才回到 `程序.lad`、`元素记录.tsv`、`分析.md`。', '',
-      '## 文件（要什么读什么）', '',
-      '| 文件 | 用途 | 读不读 |', '|---|---|---|',
-      '| 速读.md | 语义导航：每块/网络一行动作、写、读 | AI先读 |',
-      '| 语义索引.json | 单一结构化索引：块/网络/逐条指令、写读点、全部符号 | AI/查询工具 |',
-      '| 地址索引.csv | 地址→符号名、类型、读写角色、定位点 | 按地址查 |',
-      '| 程序.lad | 按块分段的LAD指令序列原文 | 需要原文时按块/网络取 |',
-      '| 元素记录.tsv / 符号地址.tsv | 元素明细 / 名字↔地址 | 按需核对/查符号 |',
-      '| 分析.md | 已有信号流、空闲段、静态体检结论 | 要结论时读 |',
-      '| 记录.json / 字符串全录.txt / 解码报告.md | 原始记录、全量字符串、报告 | 取证件，不先读 |', '',
-      ''].join('\n')
-    if (/## 怎么查[\s\S]*?(?=梯形图不落盘)/.test(txt)) txt = txt.replace(/## 怎么查[\s\S]*?(?=梯形图不落盘)/, block)
-    writeFileSync(cat, txt, 'utf8')
-  }
+  // 00-目录.md 的读法/文件表由解码打包处（decode-pack.mjs）按原生出图口径一次写全，这里不再二次改写。
   return { ok: true, text: `速读: ${join(outDir, QUICKREAD_NAME)}\n语义索引: ${join(outDir, '语义索引.json')}\n地址索引: ${join(outDir, ADDRESS_INDEX_NAME)}` }
 }
 

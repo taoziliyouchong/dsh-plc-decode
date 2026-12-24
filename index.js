@@ -1256,11 +1256,12 @@ function decodeSmartFile(file, outDir, base) {
   for (const r of records) (byPou[r.pou] ??= []).push(r)
   const stats = Object.entries(byPou).map(([p, rs]) => `${p}(${rs.length})`).join(' ')
   return {
+    outdir: out,
     proceed: `${staleWarn ? staleWarn + '\n' : ''}源文件指纹: ${fingerprint.size.toLocaleString()} B / ${fingerprint.mtime}\n`
       + `目录（AI 先读这一份；够用就别再读别的文件）: ${join(out, '00-目录.md')}\n`
       + `块统计: ${stats}\n`
       + `取数方法写在目录的「怎么查」一节（按地址/按块/按网络/按子程序取命中段，不要整份读文件）\n`
-      + `梯形图不落盘，在对话里出（用 smart-lad 取某块某网络的指令序列）`
+      + `拓扑保真：程序.lad 已改为原生 LAD 文字梯形图（网络号＝工程编号）；单段也可用 ladder-auto / smart-lad`
       + (pack?.fail ? `\n⚠️ 分件打包失败（已退回旧版单份报告）：${pack.fail}` : ''),
   }
 }
@@ -1520,7 +1521,7 @@ function buildPouStructureReport(file, data, pou, pouFilter) {
   const L = []
   L.push('# S7-200 SMART 子程序内部结构')
   L.push('')
-  L.push('> ✓ 网络拓扑（并联/串联）与沿触点（P/N）**在本工程文件里就能解出来**：用工具 `smart-lad`（`node assets/smart-lad.mjs <工程.smart> [块名]`）直接打印每块每网络的 LAD 指令序列；比较指令语法可用 `smart-opcal` 拿导出的 STL 核对。**不必再让用户从软件导出 STL**；导出 STL 只在需要交叉核对时用。')
+  L.push('> ✓ 网络拓扑（并联/串联/多分支）与沿触点（P/N）**从工程的原生 LAD 单元直接还原**：用工具 `smart-lad` 或 `ladder-auto`（底层 `assets/smart-native-lad.mjs`）按块、按原生网络号出文字梯形图；含多行库调用盒或版本不支持的网络明确标未校验。比较指令语法可用 `smart-opcal` 拿导出的 STL 核对，导出 STL 作交叉核对。')
   L.push('')
   L.push(`- 源文件: \`${file}\``)
   L.push(`- 项目名: ${projName || '—'}；块数: ${pou.length}`)
@@ -2889,7 +2890,7 @@ const SKILLS = [
  */
 function markQuickReadEntry(outd) {
   if (!outd || !existsSync(join(outd, '速读.md'))) return
-  const entry = '- **AI 先读 速读.md**：每网络（块）一行，条件｜动作｜读写地址；要确认某条再回 解码报告.md / pous/ / 程序.lad；地址总表在 地址索引.csv。\n'
+  const entry = '- **AI 先读 速读.md**：每网络（块）一行的地址读写导航（动作计数、写地址、读地址）；只做读写定位，拓扑、分支与触点极性看程序.lad或原生文字梯形图；地址总表在 地址索引.csv。\n'
   for (const [name, mark] of [
     ['00-索引.md', '## 读法\n'],
     ['00-目录.md', '## 怎么查（按问题挑一条，别整份读文件）\n'],
@@ -3005,7 +3006,7 @@ export function apply(ctx, config = {}) {
         const quick = buildSmartQuickRead(result.outdir, abs)
         if (quick.ok) markQuickReadEntry(result.outdir)
         quickNote = quick.ok
-          ? `\n下一步: 先读 ${join(result.outdir, '速读.md')}（每块/网络一行；要细节再回 00-目录.md）`
+          ? `\n下一步: 拓扑读 ${join(result.outdir, '程序.lad')}，地址读写查 ${join(result.outdir, '速读.md')}（总览见 00-目录.md）`
           : ''
         quickNote += speed.ok
           ? `\n速览: ${join(result.outdir, '程序速览.md')}`
@@ -3469,10 +3470,10 @@ export function apply(ctx, config = {}) {
     },
   })
 
-  // ── 工具十二：从 .smart 直接还原 LAD 指令序列（= 串/并联连线，不必导出 STL）──
+  // ── 工具十二：从 .smart 的原生 LAD 单元还原文字梯形图（串联/并联/多分支的真实位置，不摊平编译序列）──
   ctx.tools.register({
     name: 'smart-lad',
-    description: '西门子 S7-200 SMART 连线还原（指令序列）：直接读 .smart，按块、按网络打印该段的 LAD 指令序列——LD／A／O／AN／ON（触点串联/并联/常闭）、EU／ED（上升/下降沿）、LPS／LRD／LPP（并联支路）、＝／S／R（线圈）、比较（LDW>／OW< 等，含第二个操作数）与指令盒占位。序号即指令位次。用它回答"这段怎么串并联、哪几条是并联支路、边沿在哪"，**不必让用户从软件导出 STL**（已用导出的 STL 逐网络回归：主程序 17/17 完全一致）。只读，不改动工程文件。',
+    description: '西门子 S7-200 SMART 梯形图连线还原：直接读 .smart 的原生 LAD 单元（行列位置、常开/常闭/上升沿/下降沿、=/S/R 线圈、竖线标记与指令盒实参），按块、按原生网络号（从 1 起，与工程编号一致）输出文字梯形图——串联、并联、多分支按真实连接画出。用它回答“这段怎么串并联、哪几条是并联支路、边沿在哪、定时器与输出怎么连带”。不支持的版本/块或含多行库调用盒的网络明确报未校验，不拿平铺指令序列冒充拓扑；只读，不改动工程文件。',
     parameters: {
       type: 'object',
       properties: {
@@ -3500,7 +3501,7 @@ export function apply(ctx, config = {}) {
       if (!p) throw new Error('参数 file 不能为空')
       const abs = resolve(p)
       if (!existsSync(abs)) throw new Error(`文件不存在: ${p}`)
-      const script = join(ASSETS_DIR, 'smart-lad.mjs')
+      const script = join(ASSETS_DIR, 'smart-native-lad.mjs')
       if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
       const block = String(args.block ?? '').trim()
       const net = String(args.net ?? '').trim()
@@ -3517,8 +3518,8 @@ export function apply(ctx, config = {}) {
       const res = await shellResult(ctx, spec)
       const out = String(res.stdout?.text ?? '').trim()
       const err = String(res.stderr?.text ?? '').trim()
-      if (res.exitCode !== 0) throw new Error(`连线还原脚本退出码 ${res.exitCode}\n${err || out || '(无输出)'}`)
-      return { ok: true, text: `LAD 指令序列（${basename(abs)}${block ? ' · ' + block : ''}）:\n${out}` }
+      if (res.exitCode !== 0) throw new Error(`原生 LAD 连线还原失败（退出码 ${res.exitCode}）：${err || out || '(无输出)'}\n该块/网络拓扑未校验，不退回旧平铺序列。`)
+      return { ok: true, text: `原生 LAD 文字梯形图（${basename(abs)}${block ? ' · ' + block : ''}）:\n${out}` }
     },
   })
 
@@ -4039,15 +4040,15 @@ system.exit(0)
 
   ctx.commands.register({
     name: 'smart-lad',
-    description: 'S7-200 SMART 连线还原：打印某块每网络的 LAD 指令序列（串/并联/边沿/比较/盒）',
-    input: { hint: '<工程.smart> [块名] [网络号]' },
+    description: 'S7-200 SMART 连线还原：按原生 LAD 单元出文字梯形图（串/并联/多分支/边沿/比较/指令盒）',
+    input: { hint: '<工程.smart> [块名] [原生网络号]' },
     handler: async ({ rawInput }) => {
       try {
         const [file, block, net] = splitArgs(rawInput)
-        if (!file) throw new Error('用法: /smart-lad <工程.smart> [块名] [网络号]')
+        if (!file) throw new Error('用法: /smart-lad <工程.smart> [块名] [原生网络号]')
         const abs = resolve(file)
         if (!existsSync(abs)) throw new Error(`文件不存在: ${file}`)
-        const script = join(ASSETS_DIR, 'smart-lad.mjs')
+        const script = join(ASSETS_DIR, 'smart-native-lad.mjs')
         if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
         const spec = ctx.shell.resolve({
           command: `& node ${psq(script)} ${psq(abs)}${block ? ' ' + psq(block) : ''}${net ? ' --net=' + psq(net) : ''}`,

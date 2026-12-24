@@ -260,7 +260,7 @@ export function apply(ctx, config = {}) {
 
   regTool({
     name: 'ladder-auto',
-    description: '自动画梯形图：直接读西门子 S7-200 SMART 的 .smart 工程，按块（可选单网络）自动生成软件观感的盒式文字梯形图——母线、触点（含常闭/边沿）、比较触点（双操作数内联）、S/R/=/线圈、并联支路自动折叠，指令盒画占位框（BOX#位次，实参用 smart-box-pins 查）。输入 file=工程路径、block=块名（可选）、net=网络号（可选）、outFile=可选写盘。无需手写 spec、无需导出 STL。',
+    description: '自动画梯形图：直接读西门子 S7-200 SMART 的 .smart 工程，按原生 LAD 单元（行列、触点类型、竖线、盒实参）还原文字梯形图——常开/常闭/上升沿/下降沿、比较触点、=/S/R 线圈、指令盒与实参内联，串联与并联多分支按原生位置画出，不把平铺指令猜成支路。输入 file=工程路径、block=块名（可选）、net=原生网络号（可选，从 1 起、与工程编号一致）、outFile=可选写盘。含多行库调用盒的网络或版本不支持的块会明确标未校验，不出失真图。',
     parameters: {
       type: 'object',
       properties: {
@@ -313,8 +313,8 @@ export function apply(ctx, config = {}) {
 
   regCmd({
     name: 'ladder-auto',
-    description: '.smart 工程 → 盒式文字梯形图（自动出图，无需 spec）',
-    input: { hint: '<工程.smart> [块名] [网络号] [输出.txt]' },
+    description: '.smart 工程 → 原生 LAD 文字梯形图（按原生单元还原拓扑，无需 spec）',
+    input: { hint: '<工程.smart> [块名] [原生网络号] [输出.txt]' },
     handler: async ({ rawInput }) => {
       try {
         const parts = String(rawInput ?? '').trim().split(/\s+/).filter(Boolean)

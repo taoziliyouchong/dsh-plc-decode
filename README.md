@@ -65,7 +65,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 |---|---|
 | `plc-decode` | 统一入口：按文件头识别四格式并分发解码，参数 `file` + 可选 `outDir`；解码后出语义索引、速读件与侧栏速览 |
 | `smart-pou-structure` | 某子程序的内部结构：接口参数（L 区地址 + 类型）、盒级指令链、调用点实参 |
-| `smart-lad` | 连线还原：按块、按网络打印 LAD 指令序列（LD/A/O/AN/ON、EU/ED、LPS/LRD/LPP、线圈、比较带第二操作数、指令盒与子程序实参） |
+| `smart-lad` | 连线还原：读 `.smart` 原生 LAD 单元，按块、按原生网络号出文字梯形图（串/并联/多分支、常开/常闭/边沿、线圈、比较与盒实参）；未校验网络明示不画 |
 | `smart-opcal` | 比较指令语法核对：拿同一工程导出的 STL 逐条比对解码器按语法算出的比较助记符 |
 | `smart-ladder-elements` | 元素级读/写判定：某地址（可一批）的每个落点是触点（读）还是写 |
 | `smart-net-trace` | 网络级轨迹：给偏移区间，按顺序列出触点 / 写元件 / 指令盒 / 常数 |
@@ -79,7 +79,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `hmi-decode` | 触摸屏统一入口：按文件识别 `.hmismart` / `.fsprj` / `.nbp` / `.mcp` / `.emtp` / `.exob` / `.dpa` 并解码（`.hmismart` 走数据库直读） |
 | `hmi-diff-project` | 新旧 `.hmismart` 对比：起始画面、画面表、画面名、配套文件 |
 | `ebpro-decode` | 威纶通 EasyBuilder Pro：从编译产物 `.exob` 解画面 / 文字对象 / 报警事件 / 文字库 |
-| `ladder-auto` | 自动出梯形图：直接读 `.smart` 工程，按块（可单网络）生成盒式文字梯形图（`block`、`net`） |
+| `ladder-auto` | 自动出梯形图：直接读 `.smart` 原生 LAD 单元按真实行列与竖线生成文字梯形图（`block`、原生 `net`）；未校验网络明示不画 |
 | `ladder-dvp` | 台达 `.dvp` 工程 → 文字梯形图，可只出某几行 |
 | `ladder-from-stl` | 语句表（STL）→ 文字梯形图 + 每个网络的机械讲解 |
 | `ladder-render` | 把网络描述（spec JSON）渲染成固定版式的文字梯形图 |
@@ -112,12 +112,12 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `/smart-free-space <.smart>` | 地址占用与空闲段 |
 | `/smart-conflict <.smart>` | 地址冲突体检 |
 | `/smart-ladder <.smart> [地址]` | 元素级读/写判定 |
-| `/smart-lad <.smart> [块名] [网络号]` | 连线还原（LAD 指令序列） |
+| `/smart-lad <.smart> [块名] [原生网络号]` | 连线还原（原生 LAD 文字梯形图） |
 | `/smart-opcal <.smart> <导出.awl>` | 比较指令语法核对 |
 | `/hmi-decode <.hmismart / .fsprj / .nbp / .mcp / .emtp / .exob / .dpa> [输出目录]` | 触摸屏工程解码 |
 | `/hmi-diff <旧 .hmismart> <新 .hmismart>` | 触摸屏新旧对比 |
 | `/ladder on\|off\|status` | 梯形图开关（默认关闭，立即生效） |
-| `/ladder-auto <.smart> [块名] [网络号] [out.txt]` | 出 `.smart` 的梯形图 |
+| `/ladder-auto <.smart> [块名] [原生网络号] [out.txt]` | 出 `.smart` 的原生 LAD 文字梯形图 |
 | `/ladder-dvp <.dvp> [起行] [止行] [out.txt]` | 出 `.dvp` 的梯形图 |
 | `/ladder-stl <stl.txt> [out.txt]` | 语句表 → 梯形图 + 讲解 |
 | `/ladder-spec <spec.json> [out.txt]` | 渲染 spec JSON |
@@ -128,7 +128,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | 技能 | 内容 |
 |---|---|
 | `plc-decode-workflow` | 解码总纲：先要导出件再啃字节、判定要配核对件、CoDeSys 两处易读错、新格式的通用流程、三种 PLC 的语义导航入口 |
-| `smart-read-project-workflow` | `.smart` / `.smartlib` 的读取方法论：容器→块→指令→操作数→符号表、格式常量、引脚归属、读写判定、LAD 指令序列判读规则与边界 |
+| `smart-read-project-workflow` | `.smart` / `.smartlib` 的读取方法论：容器→块→指令→操作数→符号表、格式常量、引脚归属、读写判定、LAD 拓扑判读规则与边界 |
 | `delta-dvp-workflow` | `.dvp` 的解读流程、指令编码速查、语义导航与上下文查询、已知边界 |
 | `codesys-edit-workflow` | 直接改 `.project` 的方法：容器与记录容器格式、两条「先能还原才改」的判据、现成解析/重建实现、加动作对象与地址比较工具、改后体检与已知边界；含无头只读诊断、人在可见界面保存的边界 |
 | `dpa-edit-workflow` | 台达 DIAScreen `.dpa` 直接改二进制控件变量地址的规则：容器与正文结构、可改字段边界、长度与 gzip 重编码、改后结构与改动范围检查 |
@@ -145,7 +145,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 |---|---|
 | `.project` | `00-索引.md`（先读这份）、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`pous/<对象>.txt`（可读 ST 源码）、`raw/`（原始串证据）、`工程内容报告.md`、`全部字符串.txt`、`对象表.md`、`项目树.md`、`程序速览.md` |
 | `.dvp` | `00-索引.md`、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`（结构 / 段落注释 / 设备注释 / 指令表）、`程序速览.md`、可选 `程序解读.md` |
-| `.smart` / `.smartlib` | `00-目录.md`（先读这份）、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`、`程序.lad`、`程序速览.md`、`元素记录.tsv`、`符号地址.tsv`、`分析.md`、`记录.json`、`字符串全录.txt` |
+| `.smart` / `.smartlib` | `00-目录.md`（先读这份）、`程序.lad`（原生 LAD 文字梯形图，拓扑依据）、`速读.md`（地址读写导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`、`程序速览.md`、`元素记录.tsv`（索引流）、`符号地址.tsv`、`分析.md`、`记录.json`、`字符串全录.txt` |
 | `.hmismart` | `HMI解码报告.md`、`00-格式说明.md`、`10-画面.tsv`、`11-元件.tsv`、`12-文本.tsv`、`13-变量.tsv`、`14-对象类型.tsv`、`15-屏上文本.tsv`、`16-地址对照.tsv`；无 LocalDB 时退回二进制扫描产物 |
 | `.fsprj` | `画面.tsv`、`控件.tsv`、`控件地址.tsv`、`变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` + 画面/控件（或变量/报警/策略）JSON |
@@ -154,7 +154,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 ### 语义导航怎么查
 
-三种 PLC 解码后都会生成 `速读.md`（先读这一份）、`语义索引.json` 与 `地址索引.csv`。要查某个对象、符号、地址或网络的上下文，用随包脚本查索引与源码，不必整本读报告：
+三种 PLC 解码后都会生成 `速读.md`、`语义索引.json` 与 `地址索引.csv`（CoDeSys 与台达先读 `速读.md`；西门子 SMART 查地址读写看 `速读.md`、讲串并联拓扑先读 `程序.lad`）。要查某个对象、符号、地址或网络的上下文，用随包脚本查索引与源码，不必整本读报告：
 
 ```sh
 python assets/codesys-tools/codesys_context.py <解码目录> --object <对象名>   # 或 --symbol / --address / --task / --list
@@ -164,7 +164,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 
 - CoDeSys：`pous/` 只放可读源码（`METHOD`、`ACTION` 还原为各自容器），无法可靠还原的原始串分流到 `raw/` 仅作证据；`语义索引.json` 记录对象类型、归属、调用、被调用、声明符号与读写点，`地址索引.csv` 由同一索引派生。
 - 台达 DVP：`速读.md` 每网络一行给段名、主要动作、写/读地址；完整逐条指令在 `语义索引.json`；`?名`、`?CMP(关系)` 与未识别记录仍是推断或未决。
-- 西门子 SMART：`速读.md` 每块/网络一行给动作、写/读地址及符号短名；符号名与地址两种写法归到同一物理地址，未识别指令只标 unknown 不冒充读写。`元素记录.tsv` 与 `程序.lad` 同一套指令结果，`记录.json` 仍是原始记录索引供各分析工具按字段取。
+- 西门子 SMART：`程序.lad` 是原生 LAD 文字梯形图（拓扑、串并联与触点极性看它）；`速读.md`、`语义索引.json`、`地址索引.csv` 与 `元素记录.tsv` 只做地址读写定位（由原生单元派生的索引流派生，不表达并联结构），块号与网络号都是工程原生编号；未校验的库块／多行库盒网络在 `00-目录.md` 明示；`记录.json` 仍是原始记录索引供各分析工具按字段取。
 - 工程改动后重新解码，旧索引过期；重新解码会清理 `pous/` 与 `raw/` 的旧缓存。
 
 ## 侧栏速览
@@ -282,8 +282,9 @@ npm pack --dry-run            # 看包里内容（node_modules、publish/ 不应
 index.js                    插件入口：工具与命令注册、四格式分发、SMART 解码器、速读与语义索引接线
 hmi.js                      触摸屏解码模块（工具/命令/技能注册，由 index.js 调用）
 ladder.js                   梯形图模块（默认关闭，/ladder on；由 index.js 调用）
-assets/decode-pack.mjs      解码产物落盘（索引/目录/表格/记录；SMART 元素记录与程序.lad同源）
-assets/smart-lad.mjs        连线还原脚本（由 smart-lad 工具调用）
+assets/decode-pack.mjs      解码产物落盘（索引/目录/表格/记录；SMART 程序.lad 写原生文字图、元素记录写派生索引流）
+assets/smart-native-lad.mjs 原生 LAD 单元拓扑还原与文字梯形图（smart-lad、ladder-auto 与解码落盘共用）
+assets/smart-lad.mjs        旧平铺指令解析脚本（仅作兼容参考与 pack-ladder 批量旧路，不作拓扑依据）
 assets/smart-opcal.mjs      比较指令语法核对脚本（由 smart-opcal 工具调用）
 assets/smart-read-project-workflow.md  .smart/.smartlib 读取方法论（技能正文）
 assets/plc-decode-workflow.md 解码总纲（技能正文）
@@ -328,7 +329,7 @@ assets/ebpro-decode.mjs     威纶通 EasyBuilder Pro 解码器（读 .exob）
 assets/dpa-decode.mjs       台达 DIAScreen 解码器（读 .dpa；含控件读写地址体检）
 assets/ladder-render.mjs    文字梯形图渲染器（由 ladder-render 调用）
 assets/stl-to-ladder.mjs    STL → 梯形图（由 ladder-from-stl 调用）
-assets/smart-ladder-auto.mjs .smart 自动出图（由 ladder-auto 调用）
+assets/smart-ladder-auto.mjs .smart 自动出图（调 smart-native-lad.mjs，由 ladder-auto 调用）
 assets/pack-ladder.mjs       .smart 全块打包成一份文字梯形图（批量出图用）
 assets/dvp-ladder.mjs       .dvp 自动出图（由 ladder-dvp 调用）
 assets/platform.mjs         工程后缀 → 归档平台层目录名

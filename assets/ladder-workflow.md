@@ -10,11 +10,19 @@
 | 指令表／语句表（STL，含 `LD/A/O/=/TON/…`） | 工具 `ladder-from-stl` | `/ladder-stl <语句表.txt> [输出.txt]` |
 | 只有元件与引脚的信息（截图、解码结果、口述） | 工具 `ladder-render` | `/ladder <spec.json> [输出.txt]` |
 | 台达 DVP 工程文件 | 工具 `ladder-dvp` | `/ladder-dvp <工程.dvp> [起段] [止段]` |
-| 西门子 S7-200 SMART 工程文件 | 工具 `ladder-auto` | `/ladder-auto <工程.smart> [块名] [网络]` |
+| 西门子 S7-200 SMART 工程文件 | 工具 `ladder-auto` 或 `smart-lad` | `/ladder-auto <工程.smart> [块名] [原生网络号]` |
 
 > 一次要全部块的图（不只一块）：`node <插件>\assets\pack-ladder.mjs <工程.smart> [输出.txt] [块名]`——按块分段一次出完，盒列宽按实际内容收窄、省 token。
 
 **能拿到工程文件或 STL 就走自动那条**：串并联写在文件里，成图是确定的，不用猜；只有拿不到才走 spec 手写。
+
+### .smart 工程的接线从哪来
+
+- **首选 `smart-lad` 或 `ladder-auto`**（底层 `assets/smart-native-lad.mjs`）：直接读 `.smart` 的原生 LAD 单元（行列、常开／常闭／边沿、竖线、盒实参）出文字梯形图，不需要用户先导出 STL。网络号从 1 起、与工程界面编号一致。判读规则见技能 `smart-read-project-workflow` 的「LAD 拓扑判读规则」节。
+- **连续列才相连，空格不接导线**：分支看列右边界的竖线标记与 `┬ ├ ┤ └ ┘ ┼ │` 连通位置，不把空隙跨接成一条支路。
+- **旧平铺序列不讲拓扑**：`smart-lad.mjs` 只作旧索引／兼容参考；`元素记录.tsv`、`速读.md`、`地址索引.csv` 只做地址读写定位，不表达串并联与触点极性（讲拓扑读 `程序.lad` 或按块／网络调工具）。
+- **未校验形态明示不出图**：含多行引脚续行的库调用盒或版本不支持的块／网络，工具明确标【未校验】，不退回旧平铺折法。简单子程序调用与单块功能盒可内联为 `[CALL 名称 实参…]`。
+- **STL 导出作交叉核对**：需要独立核对时导出 STL（.awl）用 `ladder-from-stl` 出图，`smart-opcal` 核对比较指令语法。`ladder-render` 的手写 spec 约定只适用于手写 spec，不是 `.smart` 自动出图途径。
 
 ## 二、STL 自动成图
 

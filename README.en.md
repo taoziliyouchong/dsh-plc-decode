@@ -63,7 +63,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 |---|---|
 | `plc-decode` | Unified entry: detect the four PLC formats and dispatch; args `file`, optional `outDir`; produces the semantic index, quick-read files and sidebar overview after decoding |
 | `smart-pou-structure` | Internal structure of one POU: interface parameters (L-area address + type), box-level instruction chain, call sites and arguments |
-| `smart-lad` | Ladder reconstruction: per block and network, the LAD instruction sequence (LD/A/O/AN/ON, EU/ED, LPS/LRD/LPP, coils, comparisons with their second operand, instruction-box and subroutine arguments) |
+| `smart-lad` | Ladder reconstruction: reads `.smart` native LAD cells and prints text ladders per block and native network number (series/parallel/multi-branch, NO/NC/edge, coils, comparisons and box arguments); unverified networks are marked instead of drawn |
 | `smart-opcal` | Comparison-instruction syntax check: line-by-line against the STL exported from the same project |
 | `smart-ladder-elements` | Element-level read/write judgement for one address (or a batch) |
 | `smart-net-trace` | Network trace: elements, write coils, boxes and constants in offset order |
@@ -77,7 +77,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `hmi-decode` | HMI unified entry: identifies `.hmismart` / `.fsprj` / `.nbp` / `.mcp` / `.emtp` / `.exob` / `.dpa` and processes it (`.hmismart` via database direct read) |
 | `hmi-diff-project` | HMI project diff for two `.hmismart` files: start screen, screen records, screen names, companion files |
 | `ebpro-decode` | Weintek EasyBuilder Pro: decode screens / text objects / alarm events / text library from the compiled `.exob` |
-| `ladder-auto` | Auto ladder: read a `.smart` project and render box-style text ladders per block/network (`block`, `net`) |
+| `ladder-auto` | Auto ladder: renders text ladders from native `.smart` LAD cell positions and wires per block and native `net`; unverified networks are reported, not approximated |
 | `ladder-dvp` | Delta `.dvp` → text ladder, optionally limited to a line range |
 | `ladder-from-stl` | Statement list (STL) → text ladder plus a mechanical explanation per network |
 | `ladder-render` | Render a network description (spec JSON) into the fixed text-ladder layout |
@@ -110,12 +110,12 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `/smart-free-space <.smart>` | Address usage and free ranges |
 | `/smart-conflict <.smart>` | Address conflict audit |
 | `/smart-ladder <.smart> [address]` | Element-level read/write judgement |
-| `/smart-lad <.smart> [block] [network]` | Ladder reconstruction (LAD instruction sequence) |
+| `/smart-lad <.smart> [block] [native net]` | Ladder reconstruction (native LAD text ladder) |
 | `/smart-opcal <.smart> <exported.awl>` | Comparison-instruction syntax check |
 | `/hmi-decode <.hmismart / .fsprj / .nbp / .mcp / .emtp / .exob / .dpa> [outDir]` | HMI project decode |
 | `/hmi-diff <old .hmismart> <new .hmismart>` | HMI project diff |
 | `/ladder on\|off\|status` | Ladder switch (off by default; takes effect immediately) |
-| `/ladder-auto <.smart> [block] [net] [out.txt]` | Render a `.smart` project |
+| `/ladder-auto <.smart> [block] [native net] [out.txt]` | Render a native LAD text ladder from `.smart` |
 | `/ladder-dvp <.dvp> [from] [to] [out.txt]` | Render a `.dvp` project |
 | `/ladder-stl <stl.txt> [out.txt]` | Statement list → ladder + explanation |
 | `/ladder-spec <spec.json> [out.txt]` | Render a spec JSON |
@@ -126,7 +126,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | Skill | What it covers |
 |---|---|
 | `plc-decode-workflow` | Decoding ground rules: get the export first, pair every judgement with a check, two CoDeSys traps, a route for new formats, and the semantic navigation entry for all three PLC formats |
-| `smart-read-project-workflow` | Reading .smart / .smartlib: container → blocks → instructions → operands → symbol tables, format constants, pin attribution, read/write judgement, LAD instruction-sequence rules and limits |
+| `smart-read-project-workflow` | Reading .smart / .smartlib: container → blocks → instructions → operands → symbol tables, format constants, pin attribution, read/write judgement, native LAD topology rules and limits |
 | `delta-dvp-workflow` | Reading .dvp: decoding flow, instruction-encoding reference, semantic navigation and context queries, known limits |
 | `codesys-edit-workflow` | Editing `.project`: container and record-container format, the two "rebuild byte-for-byte before editing" criteria, a working parse/build implementation, adding Action objects and comparing addresses, post-edit checks and known limits; headless is read-only diagnostics and saving in the IDE is done by a person in the visible UI |
 | `dpa-edit-workflow` | Direct binary editing of Delta DIAScreen `.dpa` control addresses: container and body structure, editable field boundaries, length and gzip re-encoding, post-edit structure and change-scope checks |
@@ -143,7 +143,7 @@ By default the plugin writes to `解码归档/<platform layer>/<project folder n
 |---|---|
 | `.project` | `00-索引.md` (read this first), `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `pous/<object>.txt` (readable ST sources), `raw/` (raw-string evidence), `工程内容报告.md`, `全部字符串.txt`, `对象表.md`, `项目树.md`, `程序速览.md` |
 | `.dvp` | `00-索引.md`, `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md` (structure / section comments / device comments / instruction table), `程序速览.md`, optional `程序解读.md` |
-| `.smart` / `.smartlib` | `00-目录.md` (read this first), `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md`, `程序.lad`, `程序速览.md`, `元素记录.tsv`, `符号地址.tsv`, `分析.md`, `记录.json`, `字符串全录.txt` |
+| `.smart` / `.smartlib` | `00-目录.md` (read this first), `程序.lad` (native LAD text ladder, topology source), `速读.md` (address read/write navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md`, `程序速览.md`, `元素记录.tsv` (index stream), `符号地址.tsv`, `分析.md`, `记录.json`, `字符串全录.txt` |
 | `.hmismart` | `HMI解码报告.md`, `00-格式说明.md`, `10-画面.tsv`, `11-元件.tsv`, `12-文本.tsv`, `13-变量.tsv`, `14-对象类型.tsv`, `15-屏上文本.tsv`, `16-地址对照.tsv`; binary-scan output when no LocalDB |
 | `.fsprj` | `画面.tsv`, `控件.tsv`, `控件地址.tsv`, `变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` plus screen/control (or tag/alarm/strategy) JSON |
@@ -152,7 +152,7 @@ By default the plugin writes to `解码归档/<platform layer>/<project folder n
 
 ### Querying the semantic navigation
 
-Every decoded PLC project carries `速读.md` (read this first), `语义索引.json` and `地址索引.csv`. To inspect the context of an object, symbol, address or network, query the index and sources with the bundled scripts instead of reading whole reports:
+Every decoded PLC project carries `速读.md`, `语义索引.json` and `地址索引.csv` (start with `速读.md` for CoDeSys and Delta; for Siemens SMART, read `程序.lad` for topology and `速读.md` for address read/write lookup). To inspect the context of an object, symbol, address or network, query the index and sources with the bundled scripts instead of reading whole reports:
 
 ```sh
 python assets/codesys-tools/codesys_context.py <decoded dir> --object <name>   # or --symbol / --address / --task / --list
@@ -162,7 +162,7 @@ python assets/codesys-tools/smart_context.py <decoded dir> --address <addr>    #
 
 - CoDeSys: `pous/` holds readable sources only (`METHOD` and `ACTION` are restored from their own containers); raw strings that cannot be reliably restored are moved to `raw/` as evidence only. `语义索引.json` records object kinds, ownership, calls, callers, declared symbols and read/write points; `地址索引.csv` is derived from the same index.
 - Delta DVP: one line per network in `速读.md` gives section name, main actions and written/read addresses; every instruction lives in `语义索引.json`. `?name`, `?CMP(relation)` and unrecognised records remain inferred or undecided.
-- Siemens SMART: one line per block/network in `速读.md` gives actions, written/read addresses and symbol short names; both symbol names and addresses map to the same physical address, and unrecognised instructions are marked unknown rather than guessed as reads or writes. `元素记录.tsv` comes from the same instruction set as `程序.lad`; `记录.json` remains the raw record index for the analysis tools.
+- Siemens SMART: `程序.lad` is the native LAD text ladder (source for topology, series/parallel structure and contact polarity); `速读.md`, `语义索引.json`, `地址索引.csv` and `元素记录.tsv` are derived from a flat index stream for address read/write lookup only, never for parallel topology, and use native block and network numbers. Unverified library blocks or multi-line library-call networks are listed in `00-目录.md`. `记录.json` remains the raw record index for analysis tools.
 - Re-decode after the project changes: old indexes expire, and re-decoding clears stale files in `pous/` and `raw/`.
 
 ## Sidebar overview
@@ -281,8 +281,9 @@ npm pack --dry-run            # inspect package contents (node_modules and publi
 index.js                     plugin entry: tool and command registration, format dispatch, SMART decoder, quick-read and semantic-index wiring
 hmi.js                       HMI decoding module (tools/commands/skill registration, called by index.js)
 ladder.js                    ladder rendering module (off by default, /ladder on; called by index.js)
-assets/decode-pack.mjs       decoded-output writer (indexes, tables, records; SMART element records share the 程序.lad source)
-assets/smart-lad.mjs         ladder reconstruction script (used by smart-lad)
+assets/decode-pack.mjs       decoded-output writer (indexes, tables, records; SMART writes native text ladder to 程序.lad and derived index stream to 元素记录.tsv)
+assets/smart-native-lad.mjs  native LAD cell topology and text-ladder renderer (shared by smart-lad, ladder-auto and decode pack)
+assets/smart-lad.mjs         legacy flat-sequence parser (compatibility reference only, not a topology source)
 assets/smart-opcal.mjs       comparison-instruction syntax check script (used by smart-opcal)
 assets/smart-read-project-workflow.md  .smart/.smartlib reading methodology (skill body)
 assets/plc-decode-workflow.md decoding ground rules (skill body)
@@ -326,7 +327,7 @@ assets/ebpro-decode.mjs      Weintek EasyBuilder Pro decoder (from .exob)
 assets/dpa-decode.mjs        Delta DIAScreen decoder (from .dpa; includes the control read/write address audit)
 assets/ladder-render.mjs     text-ladder renderer (used by ladder-render)
 assets/stl-to-ladder.mjs     STL → ladder (used by ladder-from-stl)
-assets/smart-ladder-auto.mjs .smart auto renderer (used by ladder-auto)
+assets/smart-ladder-auto.mjs .smart auto renderer (calls smart-native-lad.mjs, used by ladder-auto)
 assets/pack-ladder.mjs       pack every block of a .smart project into one text-ladder file (batch rendering)
 assets/dvp-ladder.mjs        .dvp auto renderer (used by ladder-dvp)
 assets/platform.mjs          project extension → archive platform layer
