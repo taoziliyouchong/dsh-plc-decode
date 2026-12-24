@@ -296,6 +296,12 @@ def group_has_libtype(g):
     return False
 
 
+def is_persistent_tombstone(path):
+    """删掉的持久变量在注册表里以 Dummy__<原命名空间>.<原名> 留删除占位，不是仍存活的保持变量。"""
+    m = PATH_RE.match(path.strip())
+    return bool(m and m.group(1).startswith('Dummy__'))
+
+
 def ps_registry_fields(ctx):
     """persistentvarlists.auxiliary 段1 的字段文本；没有该文件或解析不通返回 None。"""
     d = ctx.blobs.get(PS_FILE)
@@ -590,6 +596,8 @@ def check_persistent(ctx, fails, notes):
     reg_paths = []
     for g in groups:
         m = PATH_RE.match(g[0])
+        if is_persistent_tombstone(g[0]):
+            continue
         if m and m.group(1) in ns_known:
             reg_paths.append((m.group(1), m.group(2), group_has_libtype(g)))
 

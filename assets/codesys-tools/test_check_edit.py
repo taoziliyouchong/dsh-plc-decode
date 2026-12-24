@@ -81,13 +81,35 @@ class TestAddressSpan(unittest.TestCase):
     def test_mx_bytes_and_spaces(self):
         self.assertEqual(cp.address_span('MX', 0, 0, 'BOOL'), ('M', 0, 1))
         self.assertEqual(cp.address_span('MX', 1, 2, 'BOOL'), ('M', 10, 1))
-        self.assertEqual(cp.address_span('MX', 250, 1, 'BOOL'), ('M', 2001, 1))
+        self.assertEqual(cp.address_span('MX', 42, 1, 'BOOL'), ('M', 337, 1))
         self.assertEqual(cp.address_span('MX', 1800, 5, 'BOOL'), ('M', 14405, 1))
         # M/I/Q 是彼此独立的地址空间
         self.assertEqual(cp.address_span('QW', 0, None, 'WORD'), ('Q', 0, 16))
         self.assertEqual(cp.address_span('IX', 0, 1, 'BOOL'), ('I', 1, 1))
         with self.assertRaises(ValueError):
             cp.address_span('ZZ', 0, None, 'WORD')
+
+    def test_leadsys_mx_number_is_byte_not_word(self):
+        # 雷赛手册：MX 的编号是字节号，MW 的编号是字号（字起址按2倍字节）。
+        # 用任意偶数 b 作通用代数夹具：%MXb.x和%MX(b+1).x落在字节b、b+1，属于 MW(b/2)，不是 MWb。
+        b = 42
+        mw = cp.address_span('MW', b, None, 'REAL')
+        self.assertEqual(mw, ('M', b * 16, 32))       # 位b*16起 = 字节2b~2b+3
+        for byte, bit in ((b, 0), (b, 6), (b + 1, 0), (b + 1, 2)):
+            mx = cp.address_span('MX', byte, bit, 'BOOL')
+            self.assertEqual(mx, ('M', byte * 8 + bit, 1))
+            self.assertFalse(mx[1] < mw[1] + mw[2] and mw[1] < mx[1] + mx[2])
+        # 这两个字节实际落在字号 b/2 的那个字里，而不是字 b。
+        word = cp.address_span('MW', b // 2, None, 'INT')
+        self.assertEqual(word, ('M', b * 8, 16))
+        for byte, bit in ((b, 0), (b, 6), (b + 1, 0), (b + 1, 2)):
+            mx = cp.address_span('MX', byte, bit, 'BOOL')
+            self.assertTrue(word[1] <= mx[1] < word[1] + word[2])
+        # 同字节的位确实包含在该字节里，说明不是“位不与别的宽度重叠”，而是编号口径不同。
+        mb = cp.address_span('MB', b, None, 'BYTE')
+        self.assertEqual(mb, ('M', b * 8, 8))
+        mx = cp.address_span('MX', b, 1, 'BOOL')
+        self.assertTrue(mb[1] <= mx[1] < mb[1] + mb[2])
 
 
 class TestGenericChecks(unittest.TestCase):
@@ -100,6 +122,11 @@ class TestGenericChecks(unittest.TestCase):
         recs = [(0, i, True) for i in range(len(raw))]
         parsed = (0x47, [{'cfg': [len(recs)], 'recs': recs}], b'')
         return SimpleNamespace(strings=raw, objs=[('demo.object', b'x', parsed)], blobs=blobs or {})
+
+    def test_persistent_dummy_tombstone_is_not_live_variable(self):
+        self.assertTrue(cp.is_persistent_tombstone('Dummy__GVL_HMI.OldVar'))
+        self.assertFalse(cp.is_persistent_tombstone('GVL_HMI.LiveVar'))
+        self.assertFalse(cp.is_persistent_tombstone('Dummy__NotAQualifiedPath'))
 
     def test_undefined_lhs_without_project_prefix_is_reported(self):
         lines = ['PROGRAM Demo', 'VAR', '\tcount : INT;', '\tdeclOnly : INT;', 'END_VAR',

@@ -8,7 +8,7 @@
 
 **三个解码程序现在都能部分改**——都只写新文件，原件保留：
 
-- **CoDeSys / LeadSysStudio `.project`（程序与变量）**：按格式直接改文本行、删声明、调记录、同步任务调用项、三处同步清持久变量；给已有 PROGRAM 新增动作对象（Action）；批量解析、比较、排序 PLC 地址。随包给规范 `codesys-edit-workflow` 与参考实现（`quick_edit.py`、`st_edit.py`、`add_action.py`、`addr_compare.py`），改后静态体检，也能用本机 LeadSys Studio 实开验证工程并登记可打开标记。
+- **CoDeSys / LeadSysStudio `.project`（程序与变量）**：按格式直接改文本行、删声明、调记录、同步任务调用项、三处同步清持久变量；给已有 PROGRAM 新增动作对象（Action）；批量解析、比较、排序 PLC 地址。随包给规范 `codesys-edit-workflow` 与参考实现（`quick_edit.py`、`st_edit.py`、`add_action.py`、`persistent_clean.py`、`addr_compare.py`），改后静态体检，也能用本机 LeadSys Studio 实开验证工程并登记可打开标记。
 - **台达 WPLSoft `.dvp`（设备批注与等长记录）**：工具 `dvp-edit` 改 GBK 设备批注（变量名、注释），或按精确命中数等长替换程序格子里的 5 字节记录（同型寄存器、位、常数换址）；改后静态复核差异。
 - **西门子 S7-200 SMART `.smart`（变量标签、批注、LAD 程序段）**：工具 `smart-edit` 四类受控动作——写段落批注、给未命名 VW 新增变量标签、改已有 LAD 网络（插入串联常闭触点、改整数常量实参）、在 POU 末尾新增程序段（克隆已有网络，或按原生模板合成单行「串联触点 ＋ SET/RESET 线圈」rung）；写后自动解压回读、重解析并核对未改区域。
 
@@ -225,7 +225,8 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 - 参考实现：`assets/codesys-tools/quick_edit.py`——可 import 后写自己的改法（`read_varint` / `split_file` / `load_strings` / `parse_container` / `build_container`）；命令行 `--check` 只做重建自检（不写文件），`--strip-blank` 是「删空行」这一个改法的示例。
 - 文本记录直改库：`assets/codesys-tools/st_edit.py`——`ProjectTextEditor(path)` 按段读 `.object` 文本记录（`object_sections`），用 `set_section_lines` 整段替换文本行，`save(out_path)` 写新文件并校验旧字符串表可逐字节重建；不启动 IDE，其余对象、meta、配置与缓存条目原样保留。
 - 新增动作对象：`assets/codesys-tools/add_action.py`——给已有 `PROGRAM` 追加一个真正的 Action（独立记录容器，带自己的 GUID 与指回父程序的 `.meta`）；克隆现有动作的 `.meta`、`.object` 结构，新增字符串表与 zip 条目。只建动作对象，父程序里的调用语句按需另写；写后重新解码确认新动作归属与正文。
-- 地址批量解析、比较、排序：`assets/codesys-tools/addr_compare.py`，纯标准库、可 import 可命令行；IEC 按区域（I→Q→M）分组、区内按真实起始位置排，起始相同由粗到细（长字→双字→字→字节→位）；台达按器件类型（X→Y→M→S→T→C→D）分组、同类型按编号与位号；跨区域／类型只分组排列，不判物理重叠。CoDeSys 解码的地址索引也走这一个核心。
+- 清持久变量：`assets/codesys-tools/persistent_clean.py`——按「命名空间.变量名」三处同步清除持久变量（删 `VAR_GLOBAL PERSISTENT*` 段里的声明、删 `PersistentVars` 的「生成注释 + 实例路径」对、把 `persistentvarlists.auxiliary` 注册表对应路径改为 `Dummy__` 删除占位）；不重排其它变量的序号、偏移或地址，只写新文件、原件保留，`check_edit.py` 的 `persistent` 项不把 `Dummy__` 占位当成存活变量。
+- 地址批量解析、比较、排序：`assets/codesys-tools/addr_compare.py`，纯标准库、可 import 可命令行；IEC 按区域（I→Q→M）分组、区内按真实起始位置排，起始相同由粗到细（长字→双字→字→字节→位）；`%MX` 尾号是字节号、`%MW` 尾号是字号（起始字节＝字号×2），尾号相同不代表同一位置；台达按器件类型（X→Y→M→S→T→C→D）分组、同类型按编号与位号；跨区域／类型只分组排列，不判物理重叠。CoDeSys 解码的地址索引也走这一个核心。
 - 无头只读诊断：`--noUI` 脚本接口只用于读取诊断。插件不提供无头写入工具——需要软件自己生成的新对象或要由软件保存的改动，由人在可见的 LeadSys 界面里新建／保存；其余按二进制格式直接改，再重新解码核对，最后由人在可见界面打开确认。
 - 改后体检：`/codesys-verify <改后工程> [原件]`（检查项 `structure` / `objpair` / `storefmt` / `taskcalls` / `orphans` / `persistent` / `persistent-format` / `openable` / `emptyseg` / `addrspan` / `identref` / `varset` / `indent` / `fastcmp` / `zip-format`，`--list` 看清单、`--only` / `--skip` 挑项、`--extra` 加载外部检查）；`persistent-format` 查 `PersistentVars` 登记源的段头、`END_VAR`、登记语句与生成注释是否完整；`taskcalls` 查调用列表的 `0x29` 分隔、`0x11` 项尾、`0x00` 结束符与项数；`openable` 只认编辑器对当前文件内容真实打开通过后登记的标记。`check_edit.py <工程> --decoded <解码目录> --only semantic` 再核对语义索引、`pous/` 行号、调用与读写点、`地址索引.csv` 与索引导航口径。`codesys-edit-check` 用改前副本当基线，查 zip 条目序列、压缩方式与属性有没有变，并核对 `openable` 标记。
 - 采样值规则：编码器位置、计数、速度等每周期可能跨多步变化的量，不用单等于某个具体数值去捕捉；改用区间、滞回、锁存、变化检测或硬件捕捉。`fastcmp` 扫描 ST 中涉及这类量的单等于比较并报出，静态检查通过不等于动态语义已证实，采样路径仍要人工复核。规则见随包技能 `codesys-edit-workflow`。
@@ -303,8 +304,10 @@ assets/codesys-tools/check_edit.py     改后体检（记录结构/对象成对/
 assets/codesys-tools/quick_edit.py     .project 改动的参考实现（解析/重建/删空行示例）
 assets/codesys-tools/st_edit.py        .project 文本记录二进制直改库（按段替换文本行、校验字符串表可重建）
 assets/codesys-tools/add_action.py     给已有 PROGRAM 新增 Action 对象（克隆结构、写新文件）
+assets/codesys-tools/persistent_clean.py  三处同步清除持久变量（声明、实例路径成对删，注册表改 Dummy__ 占位）
 assets/codesys-tools/addr_compare.py   PLC 地址批量解析、比较、排序（可 import 可命令行）
-assets/codesys-tools/test_check_edit.py  位宽规则与采样值相等检查的回归测试
+assets/codesys-tools/test_check_edit.py  位宽、MX/MW 编号口径、持久占位与采样值相等检查的回归测试
+assets/codesys-tools/test_persistent_clean.py  persistent_clean 注册表占位与删除边界回归测试
 assets/codesys-edit-workflow.md  改程序的规范（技能正文）
 assets/dpa-edit-workflow.md  台达 .dpa 控件地址直改规则（技能正文）
 assets/diascreen-tools/dpa_tools.py  台达 .dpa 控件地址 list／set／check 实现（由 dpa-edit 调用）
