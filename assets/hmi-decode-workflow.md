@@ -53,6 +53,12 @@ HmiBasicTable(元件).ParentId     = HmiBasicTable(画面).ObjId
 | `14-对象类型.tsv` | 类型码分布（核对用） |
 | `15-屏上文本.tsv` | 去重后的屏上文本（同一句多屏用「、」合并画面） |
 | `16-地址对照.tsv` | 变量 / 地址 / 数据类型 / 采集周期 / 站名 / 驱动（按地址反查屏变量） |
+| `17-元件变量.tsv` | 画面 / 元件 / 属性 / 变量名 / 地址 / 数据类型；从元件属性 blob 内嵌的变量 GUID 反查，只列被元件属性实际引用的 |
+| `18-事件脚本引用.tsv` | 宿主类型 / 宿主 / 宿主文字 / 所属画面 / 事件 / 函数 / 函数序号 / 参数序号 / 引用类型 / 引用对象 / 地址；事件脚本函数里引用的变量与画面，只列变量/画面实参 |
+| `19-报警引用.tsv` | 位报警/模拟量报警、消息号、触发变量/地址/位、消息文本、确认读/写变量与位 |
+| `20-调度引用.tsv` | 作业标识 / 作业名 / 调度时间 / 触发模式 / 周期 / 定时器 / 关联变量 / 关联地址 / 说明；无变量关联的作业如实留空 |
+
+事件脚本的归属链：`EventScript` 属性（动态块里的事件名如 OnButtonDown）→ `HmiFunctionList` → `HmiFunctionListEntry`（函数条目）→ `HmiParameterInstance`（参数实例，按顺序）；参数值类型为 HMI 变量或画面时给出引用对象与地址。函数名取系统函数对象 ObjName；对象名只是 `HmiSystemFunction` 时写成 `系统函数(Id 前 8 位)`，不猜名字。报警引用来自 `HmiBitMessageTable` / `HmiAnalogMessageTable`，消息文本从 `HmiTextTable` 取；作业/调度来自 `HmiJobTable`，变量关联只认能核实的 TimerId 或 `HmiTagTable.JobNumber`，没有就空着。老库缺可选表时对应文件为空表头，不拖垮基础解码。
 
 单个工程也可以直接跑脚本（产物目录与工具一致）：
 
@@ -92,7 +98,7 @@ node assets/hmi-auto-decode.mjs <工程文件或工程目录> [输出目录]
 - **源文件被 WinCC 打开时会被独占**：复制要带 `FileShare::ReadWrite|Delete`。
 - **残留 LocalDB 库会锁住源文件**（`RECOVERY_PENDING`，`sp_detach_db` 报 `Cannot detach a suspect or recovery pending database`）：先 `sqllocaldb stop WINCCFLEX2022 -k` 再复制；库若是挂在源文件上，`ALTER DATABASE ... SET EMERGENCY` → `SET OFFLINE WITH ROLLBACK IMMEDIATE` → `sp_detach_db` 放掉。
 - **项目文本导出（Screens.xls）没有画面列**，且会丢弃「一源多译」的文本（日志：`存在多种不同的翻译，不能再唯一分配该文本，因此将在导出时忽略`）。要画面归属就用数据库，别指望导出表。
-- **查某个地址/变量时别做大范围 grep**：含压缩块原文的几份产物里宽 pattern（如 `VW`）会刷出几百行垃圾、把上下文冲掉；要查就用具体串。另：**地址表里出现 ≠ 画面绑定**，要知道挂在哪个控件上，回 `11-元件.tsv` / `12-文本.tsv` 查一层。
+- **查某个地址/变量时别做大范围 grep**：含压缩块原文的几份产物里宽 pattern（如 `VW`）会刷出几百行垃圾、把上下文冲掉；要查就用具体串。另：**地址表里出现 ≠ 画面绑定**，要知道挂在哪个控件上直接查 `17-元件变量.tsv`（画面｜元件｜属性｜变量名｜地址｜数据类型）；只出现在变量表、不在该表里的变量没有元件属性直接引用（脚本/报警等其它引用不算）。
 
 ### 旁路：`.data` 与 `.srt`
 

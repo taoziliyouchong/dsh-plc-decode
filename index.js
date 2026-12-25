@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { writeSmartPack, writeSourcePack } from './assets/decode-pack.mjs'
+import { analyzeSmartNativeRw } from './assets/smart-native-lad.mjs'
 import { registerHmi } from './hmi.js'
 import { apply as applyLadder, maybeLadderHint } from './ladder.js'
 import { apply as applyView, buildCodesysSpeedView, buildSmartSpeedView, buildSpeedView, notifySpeedView } from './view/index.js'
@@ -167,11 +168,56 @@ function defaultArchiveDir(file, base) {
   const stem = basename(file, extname(file))
   const folder = basename(dir)
   let name = folder || stem
+  // 统一工程目录把 PLC 放在通用的 PLC/ 子目录里；直接用「PLC」当归档名会让所有工程撞进同一个目录。
+  // 这种通用容器名改用上一级工程目录名；上一级也取不到才退回文件名。
+  if (/^(plc|plcs|程序|工程|project|projects|src|source|code)$/i.test(folder)) {
+    const parent = basename(dirname(dir))
+    if (parent && parent !== folder) name = parent
+  }
+  const baseName = name
   try {
     const siblings = readdirSync(dir).filter((n) => /\.(smart|smartlib|dvp|project)$/i.test(n))
-    if (siblings.length > 1) name = `${folder}_${stem}`
+    if (siblings.length > 1) name = `${baseName}_${stem}`
   } catch { /* 读不到目录就退回文件名 */ }
   return join(archiveRootPath(base), platformOf(file), name)
+}
+
+/** 找同源文件的旧归档（记录.json 的 fingerprint.file 同名、大小或时间不同），避免误用过期解码结论。
+ *  归档根下有历史平铺目录、平台层下有新目录，两处都扫；读不到/损坏的记录跳过。 */
+function findStalePeers(file, base, out, fingerprint) {
+  const root = archiveRootPath(base)
+  const name = basename(file)
+  const scanDirs = [root, join(root, platformOf(file))]
+  const hits = []
+  const seen = new Set()
+  // 不同工程可能都把文件叫「西门子.smart」：先看工程标识（上一级目录名里的长字母数字串）是否出现在归档目录名里；
+  // 没有可识别标识时，只认目录名与上一级工程目录名互为包含关系的归档，避免把别的项目报成旧版。
+  const parentName = basename(dirname(dirname(file)))
+  const tokens = [parentName, basename(dirname(file))].flatMap(s => s.match(/[A-Za-z0-9]{6,}/g) || [])
+  const plausible = (d) => {
+    const dl = d.toLowerCase()
+    if (parentName && dl.length >= 4 && (dl.includes(parentName.toLowerCase()) || parentName.toLowerCase().includes(dl))) return true
+    return tokens.some(t => dl.includes(t.toLowerCase()))
+  }
+  for (const scanDir of scanDirs) {
+    let dirs = []
+    try { dirs = readdirSync(scanDir, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name) } catch { continue }
+    for (const d of dirs) {
+      if (!plausible(d)) continue
+      const dir = join(scanDir, d)
+      if (seen.has(resolve(dir)) || resolve(dir) === resolve(out)) continue
+      seen.add(resolve(dir))
+      const pj = join(dir, '记录.json')
+      if (!existsSync(pj)) continue
+      try {
+        const fp = JSON.parse(readFileSync(pj, 'utf8')).fingerprint
+        if (fp && fp.file === name && (fp.size !== fingerprint.size || fp.mtime !== fingerprint.mtime)) {
+          hits.push(`${dir}（${fp.size} B / ${fp.mtime}）`)
+        }
+      } catch { /* 损坏的记录跳过 */ }
+    }
+  }
+  return hits
 }
 
 /** 把命令名后的原始输入按 shell 引号规则切成参数（支持带空格路径）。 */
@@ -1183,6 +1229,7 @@ function decodeSmartFile(file, outDir, base) {
       } catch { /* 旧记录损坏，忽略 */ }
     }
   }
+  const peerWarn = findStalePeers(file, base, out, fingerprint)
   mkdirSync(out, { recursive: true })
   // 网络行元数据（供解码报告 2.8 节）：行首 01 00 00 03 01，行内盒序列 01 01 00 00 00
   const netRows = []
@@ -1257,7 +1304,7 @@ function decodeSmartFile(file, outDir, base) {
   const stats = Object.entries(byPou).map(([p, rs]) => `${p}(${rs.length})`).join(' ')
   return {
     outdir: out,
-    proceed: `${staleWarn ? staleWarn + '\n' : ''}源文件指纹: ${fingerprint.size.toLocaleString()} B / ${fingerprint.mtime}\n`
+    proceed: `${staleWarn ? staleWarn + '\n' : ''}${peerWarn.length ? `⚠️ 发现同源旧归档（与当前原件指纹不一致，结论已过期，别引用）：${peerWarn.join('；')}\n` : ''}源文件指纹: ${fingerprint.size.toLocaleString()} B / ${fingerprint.mtime}\n`
       + `目录（AI 先读这一份；够用就别再读别的文件）: ${join(out, '00-目录.md')}\n`
       + `块统计: ${stats}\n`
       + `取数方法写在目录的「怎么查」一节（按地址/按块/按网络/按子程序取命中段，不要整份读文件）\n`
@@ -1302,7 +1349,15 @@ function parseSmartOnce(file) {
     if (!userSyms.some(u => u.addr === s.addr && u.name === s.name)) userSyms.push(s)
   }
   const sysSyms = findSymbols(data, sym.sysStart, sym.end, { 0x200: 'SM' }, true)
-  return { projName, innerVer, records, blockStreams, userSyms, sysSyms }
+  // 接口表（含工程内自带的库块）供原生调用盒补参数类型；引脚名与方向由原生引脚标签决定，不依赖本表。
+  const blockIfaces = []
+  for (let k = 0; k < pou.length; k++) {
+    const a = pou[k].off
+    const b = Math.min(k + 1 < pou.length ? pou[k + 1].off : data.length, sym.start)
+    const ifsTyped = parseIfaceParams(data, a, b).map(p => ({ name: p.name, addr: fmtOperand(p.type, 0x2000, p.val), type: L_TYPE_NAME[p.type] ?? '' }))
+    blockIfaces.push({ name: pou[k].name, ifs: ifsTyped.length ? ifsTyped : findInterface(data, a, b).map(f => ({ name: f.name, addr: '', type: '' })) })
+  }
+  return { projName, innerVer, records, blockStreams, userSyms, sysSyms, blockIfaces }
 }
 
 /** 新旧 SMART 工程对比（块清单/主程序调用链/I-O 引用/符号表差异），输出 markdown 报告
@@ -2436,6 +2491,63 @@ function ladderElementsReport(data, want) {
   return L.join('\n')
 }
 
+/** 原生 LAD 读写判定：覆盖块以 analyzeSmartNativeRw 为准；未校验块只给「编译记录出现」线索，不冒充读写结论。
+ *  旧「元素描述串」扫描看不到线圈与指令盒 OUT，曾把被 MOV/线圈写的地址报成「程序从没写过」，这里不再采用。 */
+function smartNativeRwReport(abs, want) {
+  const wants = String(want).split(/[,，\s]+/).filter(Boolean).map(s => s.toUpperCase())
+  let allBlocks = []
+  let records = []
+  let interfaces = []
+  try { const parsed = parseSmartOnce(abs); records = parsed.records || []; interfaces = parsed.blockIfaces || []; allBlocks = [...new Set(records.map(r => r.pou).filter(b => b && b !== '(文件头)'))] } catch {}
+  const native = analyzeSmartNativeRw(abs, { interfaces })
+  if (!native.ok) return `原生 LAD 读写判定不可用（${native.reason}）；未退回旧元素扫描，免得把线圈/指令盒的写误报成没写。`
+  const covered = new Set(native.blocks || [])
+  const missing = allBlocks.filter(b => !covered.has(b))
+  const occOf = (w) => native.occurrences.filter(o => o.writes.includes(w) || o.reads.includes(w) || o.unknown.includes(w))
+  const recOf = (w) => {
+    const m = new Map()
+    for (const r of records) if ((r.operands || []).includes(w)) m.set(r.pou, (m.get(r.pou) || 0) + 1)
+    return m
+  }
+  const L = []
+  L.push(`## 原生 LAD 读写判定（${basename(abs)}）`)
+  L.push(`- 已校验覆盖：${native.blocks.length} 块（${native.blocks.join('、')}）`)
+  L.push(`- 未校验块（不在读写判定范围）：${missing.length ? missing.join('、') : '无'}`)
+  L.push('- 依据：原生 LAD 单元的触点、线圈、指令盒实参；只有能确定 OUT 的指令盒才判写。多行库调用盒按原生引脚标签与方向判定（输出记写、普通输入记读、DataPtr 等指针输入与引脚/实参数目对不上的调用记「未判」）。')
+  L.push('')
+  if (wants.length > 1) {
+    L.push(`| 地址 | 写 | 读 | 未判 | 写落点 | 读落点 |`)
+    L.push('|---|---|---|---|---|---|')
+    for (const w of wants) {
+      const rows = occOf(w)
+      const wr = rows.filter(r => r.writes.includes(w)), rd = rows.filter(r => r.reads.includes(w)), uk = rows.filter(r => r.unknown.includes(w))
+      const pos = (arr) => [...new Set(arr.map(r => `${r.block} N${r.net}`))].slice(0, 4).join('、') || '—'
+      L.push(`| \`${w}\` | ${wr.length ? `**${wr.length}**` : 0} | ${rd.length} | ${uk.length} | ${pos(wr)} | ${pos(rd)} |`)
+    }
+    L.push('')
+  }
+  for (const w of wants) {
+    const rows = occOf(w)
+    const wr = rows.filter(r => r.writes.includes(w)), rd = rows.filter(r => r.reads.includes(w)), uk = rows.filter(r => r.unknown.includes(w))
+    const recBlocks = recOf(w)
+    L.push(`### ${w} —— 原生已校验块：写 ${wr.length} / 读 ${rd.length} / 未判 ${uk.length}`)
+    for (const r of rows) {
+      const role = r.writes.includes(w) ? '写' : r.reads.includes(w) ? '读' : '未判'
+      L.push(`  ${role}  ${r.block} N${r.net}  ${r.token}`)
+    }
+    if (!rows.length) L.push('  （原生已校验块里没有出现该地址）')
+    if (!wr.length) {
+      if (missing.length) L.push(`  → 原生已校验块中未见写。**不能据此说全程序没写过**：未校验块 ${missing.join('、')} 不在判定范围，另见下方编译记录出现。`)
+      else L.push('  → 原生已校验块覆盖工程全部块，其中未见写操作。')
+    }
+    if (uk.length) L.push(`  → 另有 ${uk.length} 处「未判」（指针型输入如 DataPtr、引脚与实参数目对不上的库调用或未知指令），这些实参的读写语义不当成没写；库调用各引脚的实际连接值见 库调用实参.tsv。`)
+    L.push(`  → 编译记录出现块（全部 ${allBlocks.length} 块，只证出现不判读写）：${recBlocks.size ? [...recBlocks.entries()].map(([b, n]) => `${b}(${n}条)`).join('、') : '全无'}`)
+    L.push('')
+  }
+  L.push('> 边界：本判定只覆盖原生 LAD 已校验块；未校验的库块内部代码不在结论内，多行库调用盒的连接实参已按原生引脚标签展开（引脚与实参数目对不上的调用只列实参不判方向）。要查某地址是否只在某个块出现，读归档里的 地址出现.tsv（编译侧全块出现索引）；查库调用实际接线读 库调用实参.tsv。')
+  return L.join('\n')
+}
+
 function ladderElementsRange(data, A, B) {
   const rows = ladderElems(data, A, B, elemSymMap(data))
   const L = rows.map(r => `0x${r.off.toString(16).padStart(6, '0')}  ${r.kind === 1 ? '触点' : r.kind === 2 ? '写  ' : 'kind=' + r.kind}  ${r.name}`)
@@ -3376,7 +3488,7 @@ export function apply(ctx, config = {}) {
   // ── 工具十：梯形图元素级读/写判定（判定函数已提到模块级，供 var-usage 共用）──
   ctx.tools.register({
     name: 'smart-ladder-elements',
-    description: '西门子 S7-200 SMART 梯形图元素级读/写判定：给一个地址或**一批地址**（逗号分隔，如 M29.0,M29.1,M29.2）→ 批量给"每个地址几处写、几处读、落点在哪"的表，并列出每处是「触点（读）」还是「写（线圈、带 OUT 的指令盒、S-R 置位复位线圈）」；用符号名写的元素一并解出并回查符号表映射成地址。用于回答"这些位到底有没有被写""模式切换时是谁把它复位的"这类引用分布与字节定位都答不准的问题——带符号名的元素（S/R 线圈最常见）存的是名字不是地址，只按地址扫会漏判成"从没写过"。给 from/to 时按偏移顺序列出该段全部元素。只读，不改动工程文件。',
+    description: '西门子 S7-200 SMART 原生 LAD 读/写判定：给一个地址或一批地址（逗号分隔）→ 列出每处在哪个块/网络、是读（触点、能确定 IN 的指令盒）还是写（线圈、能确定 OUT 的指令盒）；多行库调用盒与未知指令记「未判」。只把原生已校验块纳入读写结论，未校验库块另附编译记录出现块作线索。用于回答"这些位到底有没有被写""谁把它置位/复位"；不再用旧的元素串扫描（它看不到线圈与 MOV 的写，会误报从没写过）。给 from/to 时按偏移顺序列出该段全部元素。只读，不改动工程文件。',
     parameters: {
       type: 'object',
       properties: {
@@ -3407,7 +3519,7 @@ export function apply(ctx, config = {}) {
       if (!existsSync(abs)) throw new Error(`文件不存在: ${p}`)
       const { data } = decodeContainer(readFileSync(abs))
       const addr = String(args.addr ?? '').trim().toUpperCase()
-      if (addr) return { ok: true, text: `元素级读/写判定（${basename(abs)}）:\n${ladderElementsReport(data, addr)}` }
+      if (addr) return { ok: true, text: smartNativeRwReport(abs, addr) }
       const from = parseInt(String(args.from ?? '').replace(/^0x/i, ''), 16)
       const to = parseInt(String(args.to ?? '').replace(/^0x/i, ''), 16)
       if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) throw new Error('需要 addr，或给出有效的 from/to（十六进制）')
@@ -4097,7 +4209,7 @@ system.exit(0)
 
   ctx.commands.register({
     name: 'smart-ladder',
-    description: 'S7-200 SMART 梯形图元素级读/写判定（某地址的全部落点 + 每处是触点还是写）',
+    description: 'S7-200 SMART 原生 LAD 读/写判定（某地址的读写落点 + 未校验范围）',
     input: { hint: '<工程.smart> <地址，如 M28.2｜起hex 止hex>' },
     handler: async ({ rawInput }) => {
       try {
@@ -4107,7 +4219,7 @@ system.exit(0)
         if (!existsSync(abs)) throw new Error(`文件不存在: ${file}`)
         const { data } = decodeContainer(readFileSync(abs))
         if (a2 && !/^[0-9a-fA-F]{3,8}$/.test(a2)) {
-          return { kind: 'success', text: `元素级读/写判定（${basename(abs)}）:\n${ladderElementsReport(data, a2.toUpperCase())}` }
+          return { kind: 'success', text: smartNativeRwReport(abs, a2.toUpperCase()) }
         }
         const from = parseInt(String(a2 || '').replace(/^0x/i, ''), 16)
         const to = parseInt(String(a3 || '').replace(/^0x/i, ''), 16)

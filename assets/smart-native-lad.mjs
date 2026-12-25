@@ -533,6 +533,192 @@ export function buildSmartNativeArtifacts(file) {
   return { ok: true, ladText: lad.join('\n') + '\n', indexRows: rows, verified, unsupported: [], issues: allIssues }
 }
 
+// ───────────────────────── 原生单元读/写判定（供 smart-ladder-elements 使用） ─────────────────────────
+
+// 写出结果在最后一位实参的指令（MOV / 算术 / 转换 / 移位）。读 = 其余带地址的实参。
+const NATIVE_RW_LAST = /^(MOV|ADD|SUB|MUL|DIV|INC|DEC|SHL|SHR|ROL|ROR|WAND|WOR|WXOR|B_I|I_B|BCD_I|I_BCD|I_DI|D_I|I_R|R_I|DI_R|R_D|ROUND|TRUNC|CEIL|FLOOR|NEG|ABS|SQRT|EXP|LN|LOG|SIN|COS|TAN|ATAN|SWAP|FILL)/i
+// 定时器把第一个操作数（Txx）当写；时基/预置值是读。计数器引脚多，归入未判。
+
+/** 多行库调用盒：按同列下方的引脚单元读出有序引脚表（左列标签=输入，右列标签=输出）。
+ *  顺序：逐行、行内按列；调用实参的次序是「未接扳式触点的输入（按此顺序），再全部输出（按此顺序）」。 */
+function callPinLayout(cells, head) {
+  const inputs = [], outputs = []
+  for (let r = head.row + 1; ; r++) {
+    const c = cells.find(x => x.row === r && x.col === head.col && x.cellType === 1001 && (x.cellSubtype === 1 || x.cellSubtype === 2))
+    if (!c) break
+    for (const l of (c.labelLR || [])) {
+      const L = cleanLabel(l.labelL), R = cleanLabel(l.labelR)
+      if (L && !inputs.includes(L)) inputs.push(L)
+      if (R && !outputs.includes(R)) outputs.push(R)
+    }
+  }
+  return { inputs, outputs }
+}
+
+/** 多行库调用盒：哪些 BOOL 引脚由左侧触点在引脚行上直接驱动（如 MBUS_MSG.First、MBUS_CTRL.Mode）。 */
+function callPinDrivenInputs(cells, head, ctx) {
+  const out = new Map()
+  for (const c of cells) {
+    if (!(c.row > head.row && c.col === head.col && c.cellType === 1001 && c.cellSubtype === 1 && c.cellFlags === 0)) continue
+    const name = cleanLabel((c.labelLR || []).map(l => l.labelL).find(Boolean))
+    if (!name) continue
+    const left = cells.filter(x => x.row === c.row && x.col < head.col && x.cellType !== 0 && x.cellType !== 1 && x.cellType !== 1001 && x.cellSubtype === 3).sort((a, b) => a.col - b.col)
+    if (!left.length) continue
+    const parts = []
+    const notes = { issues: [], legend: new Map() }
+    for (const x of left) {
+      const d = describeCell(x, ctx, notes)
+      if (!d) continue
+      if (d.kind === 'edge') parts.push(d.op || '')
+      else if (d.kind === 'compare') parts.push(String(d.token || d.op).replace(/^─┤|├─$/g, ''))
+      else parts.push(d.op || '')
+    }
+    if (parts.length) out.set(name, parts.join(' → '))
+  }
+  return out
+}
+
+/**
+ * 取一个多行库调用盒的全部连接实参：以原生引脚单元的标签与次序为准（不依赖工程里是否带库块定义）。
+ * 实参顺序 = 未被引脚行左侧触点驱动的输入（按引脚表行序） + 全部输出（按引脚表行序）；
+ * 接口表（工程自带库块时）只用来补参数类型，缺失时类型留空。引脚与实参数目对不上时不硬套名字。
+ */
+function callBoxInfo(cells, head, ctx, interfaces) {
+  const mn = boxMnemonic(head)
+  const name = String(mn.mnemonic || '').replace(/^CALL\s*/i, '').trim()
+  const raw = readArgs(head, ctx, { issues: [], legend: new Map() })
+  const { inputs, outputs } = callPinLayout(cells, head)
+  const driven = callPinDrivenInputs(cells, head, ctx)
+  const ib = (interfaces || []).find(b => b.name === name)
+  const typeByName = new Map(((ib?.ifs) || []).filter(p => !/^(EN|ENO)$/i.test(p.name)).map(p => [p.name, p.type || '']))
+  const rows = []
+  let mapped = false
+  if (inputs.length && inputs.length + outputs.length === raw.length + driven.size) {
+    mapped = true
+    let ai = 0
+    for (const pin of inputs) {
+      if (driven.has(pin)) rows.push({ pin, dir: '输入', type: typeByName.get(pin) || '', value: driven.get(pin), addr: '', source: '引脚触点' })
+      else { const a = raw[ai++] || { text: '' }; rows.push({ pin, dir: '输入', type: typeByName.get(pin) || '', value: a.text, addr: a.addr || '', source: '引脚标签' }) }
+    }
+    if (ai === raw.length - outputs.length) {
+      for (const pin of outputs) { const a = raw[ai++] || { text: '' }; rows.push({ pin, dir: '输出', type: typeByName.get(pin) || '', value: a.text, addr: a.addr || '', source: '引脚标签' }) }
+    } else mapped = false
+  }
+  if (!mapped) {
+    rows.length = 0
+    for (const [pin, expr] of driven) rows.push({ pin, dir: '输入', type: '', value: expr, addr: '', source: '引脚触点' })
+    raw.forEach((a, i) => rows.push({ pin: `实参#${i + 1}`, dir: '未定', type: '', value: a.text, addr: a.addr || '', source: inputs.length ? '未校验：引脚与实参数目不一致' : '未校验：没有引脚标签' }))
+  }
+  return { name, mapped, rows }
+}
+
+/**
+ * 扫全工程多行库调用盒，返回每个调用的连接实参行（供 库调用实参.tsv 与读写判定用）。
+ * @param {string} file - .smart 路径
+ * @param {{interfaces?: Array}} opts - blockIfaces（名称 + ifs[{name,type}]）
+ */
+export function collectSmartCallArgs(file, opts = {}) {
+  const nat = inspectSmartNative(file)
+  if (!nat.ok) return { ok: false, reason: nat.reason, calls: [] }
+  const ctx = { symByName: nat.symByName, symByAddr: nat.symByAddr }
+  const calls = []
+  for (const p of nat.pous) {
+    for (const n of p.networks) {
+      const cells = n.ladCell || []
+      for (const c of cells) {
+        if (!(c.cellType === 1001 && c.cellFlags !== 0)) continue
+        const hasPin = cells.some(x => x.cellType === 1001 && x.cellSubtype === 1 && x.cellFlags === 0 && x.col === c.col && x.row > c.row)
+        if (!hasPin) continue
+        const info = callBoxInfo(cells, c, ctx, opts.interfaces || [])
+        if (info.rows.length) calls.push({ block: p.name, net: n.index + 1, ...info })
+      }
+    }
+  }
+  return { ok: true, calls }
+}
+
+/**
+ * 按原生 LAD 单元逐网络判定触点的读、线圈/指令盒 OUT 的写。
+ * 与旧「元素描述串」扫描的区别：线圈、带 OUT 的指令盒不都在元素流里，必须从原生单元取；
+ * 多行库调用盒的连接实参、未知指令只记「未判」，不冒充写。
+ * @returns {{ok:boolean, blocks?:string[], occurrences?:Array, reason?:string}}
+ */
+export function analyzeSmartNativeRw(file, opts = {}) {
+  const native = inspectSmartNative(file)
+  if (!native.ok) return { ok: false, reason: native.reason }
+  const ctx = { symByName: native.symByName, symByAddr: native.symByAddr }
+  const occ = []
+  for (const p of native.pous) {
+    for (const n of p.networks) {
+      const netNo = n.index + 1
+      const cells = n.ladCell || []
+      const hasPinRow = cells.some(c => c.cellType === 1001 && c.cellSubtype === 1 && c.cellFlags === 0)
+      for (const c of cells) {
+        if (c.cellType === 0 || c.cellType === 1) continue
+        if (c.cellType === 25 || c.cellType === 26) continue // 边沿触点无操作数
+        const sub = c.cellSubtype
+        const notes = { issues: [], legend: new Map() }
+        if (sub === 3) {
+          const args = readArgs(c, ctx, notes)
+          const addrs = args.filter(a => a.addr).map(a => a.addr)
+          if (!addrs.length) continue
+          const d = describeCell(c, ctx, notes)
+          if (!d) continue
+          occ.push({ block: p.name, net: netNo, kind: '触点', op: d.op || '', token: d.token, reads: [...new Set(addrs)], writes: [], unknown: [] })
+        } else if (sub === 4) {
+          if (c.cellType === 365) continue
+          const args = readArgs(c, ctx, notes)
+          const addrs = args.filter(a => a.addr).map(a => a.addr)
+          const d = describeCell(c, ctx, notes)
+          if (!d || !addrs.length) continue
+          occ.push({ block: p.name, net: netNo, kind: '线圈', op: d.op || '', token: d.token, reads: [], writes: [addrs[0]], unknown: [] })
+        } else if (sub === 1) {
+          if (c.cellType === 365) continue // ENI 无地址
+          if (c.cellType === 1001 && c.cellFlags === 0) continue // 多行库调用盒的引脚续行，取头单元统一记未判即可
+          const args = readArgs(c, ctx, notes)
+          const addrs = args.filter(a => a.addr).map(a => a.addr)
+          if (!addrs.length) continue
+          const d = describeCell(c, ctx, notes)
+          if (!d || d.kind !== 'box') continue
+          const op = d.op || ''
+          const rec = { block: p.name, net: netNo, kind: '指令盒', op, token: d.token, reads: [], writes: [], unknown: [] }
+          if (hasPinRow && c.cellType === 1001) {
+            // 多行库调用盒：已能按接口表映射的引脚按方向计读/写；指针型输入（如 DataPtr）只记未判。
+            const info = callBoxInfo(cells, c, ctx, opts.interfaces || [])
+            const rds = [], wrs = [], unk = []
+            for (const pin of info.rows) {
+              if (pin.source === '引脚触点' || !pin.addr) continue
+              if (pin.dir === '输出') wrs.push(pin.addr)
+              else if (pin.dir === '输入') {
+                if (/ptr/i.test(pin.pin) || /DWORD/i.test(pin.type)) unk.push(pin.addr)
+                else rds.push(pin.addr)
+              } else unk.push(pin.addr)
+            }
+            rec.reads = [...new Set(rds)]
+            rec.writes = [...new Set(wrs)]
+            rec.unknown = [...new Set(unk)]
+            rec.token = `─[CALL ${info.name} ${info.rows.filter(x => x.source !== '引脚触点').map(x => `${x.pin}=${x.value}`).join(', ')}]─`
+          } else if (hasPinRow || /^CALL\b/i.test(op)) {
+            rec.unknown = [...new Set(addrs)]
+          } else if (/^(TON|TOF|TONR)$/i.test(op)) {
+            rec.writes = [addrs[0]]
+            rec.reads = [...new Set(addrs.slice(1))]
+          } else if (/^READ_RTC$/i.test(op)) {
+            rec.writes = [addrs[0]]
+          } else if (NATIVE_RW_LAST.test(op)) {
+            rec.writes = [addrs[addrs.length - 1]]
+            rec.reads = [...new Set(addrs.slice(0, -1))]
+          } else {
+            rec.unknown = [...new Set(addrs)]
+          }
+          occ.push(rec)
+        }
+      }
+    }
+  }
+  return { ok: true, blocks: native.pous.map(p => p.name), occurrences: occ }
+}
+
 // CLI：node smart-native-lad.mjs <工程.smart> [块名] [网络号|--net=网络号]
 if (process.argv[1] && process.argv[1].endsWith('smart-native-lad.mjs')) {
   const argv = process.argv.slice(2)

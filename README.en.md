@@ -31,7 +31,7 @@ In addition, `dpa-edit` rewrites existing control variable addresses in Delta DI
 
 | File | Brand | Decoded |
 |---|---|---|
-| `.hmismart` | Siemens WinCC flexible SMART (Smart Line) | Database direct read: screens / objects / texts (with screen attribution) / tags; without a local LocalDB it falls back to a binary scan that yields only object names and unattributed texts; sibling `{{GUID}}.data` still adds tag names, control names, binding candidates and the type table |
+| `.hmismart` | Siemens WinCC flexible SMART (Smart Line) | Database direct read: screens / objects / texts (with screen attribution) / tags, plus object-tag bindings, event script references, alarm references and job/schedule references; without a local LocalDB it falls back to a binary scan that yields only object names and unattributed texts; sibling `{{GUID}}.data` still adds tag names, control names, binding candidates and the type table |
 | `.fsprj` or a folder containing `HMI\Frame` | Flexem FStudio | Screens / controls / control addresses (from `HMI\System\fs2.s3db` and `Bin\fshmi.bin`) |
 | `.nbp` | Omron NB-Designer | Screens / controls / addresses (XML) |
 | `.mcp` / `.mcgs` | MCGS / LSTP Studio | Screens / tags / alarms / strategies (Access database) |
@@ -65,7 +65,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `smart-pou-structure` | Internal structure of one POU: interface parameters (L-area address + type), box-level instruction chain, call sites and arguments |
 | `smart-lad` | Ladder reconstruction: reads `.smart` native LAD cells and prints text ladders per block and native network number (series/parallel/multi-branch, NO/NC/edge, coils, comparisons and box arguments); unverified networks are marked instead of drawn |
 | `smart-opcal` | Comparison-instruction syntax check: line-by-line against the STL exported from the same project |
-| `smart-ladder-elements` | Element-level read/write judgement for one address (or a batch) |
+| `smart-ladder-elements` | Native LAD read/write judgement for one address (or a batch): read / write / undecided positions in native-verified blocks (contacts / coils / box OUT; pointer inputs and unmatched library calls marked undecided), plus compile-record occurrences for unverified blocks |
 | `smart-net-trace` | Network trace: elements, write coils, boxes and constants in offset order |
 | `smart-box-pins` | Box pin table: pin name = actual argument for library call boxes (MBUS_CTRL, MBUS_MSG, TON, CTU, MOV_*, …) |
 | `smart-pin-dump` | Byte-level location: all occurrences of an address, or the operand records inside an offset range |
@@ -109,7 +109,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `/smart-diff <old> <new>` | SMART project diff |
 | `/smart-free-space <.smart>` | Address usage and free ranges |
 | `/smart-conflict <.smart>` | Address conflict audit |
-| `/smart-ladder <.smart> [address]` | Element-level read/write judgement |
+| `/smart-ladder <.smart> [address]` | Native LAD read/write judgement |
 | `/smart-lad <.smart> [block] [native net]` | Ladder reconstruction (native LAD text ladder) |
 | `/smart-opcal <.smart> <exported.awl>` | Comparison-instruction syntax check |
 | `/hmi-decode <.hmismart / .fsprj / .nbp / .mcp / .emtp / .exob / .dpa> [outDir]` | HMI project decode |
@@ -143,8 +143,8 @@ By default the plugin writes to `解码归档/<platform layer>/<project folder n
 |---|---|
 | `.project` | `00-索引.md` (read this first), `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `pous/<object>.txt` (readable ST sources), `raw/` (raw-string evidence), `工程内容报告.md`, `全部字符串.txt`, `对象表.md`, `项目树.md`, `程序速览.md` |
 | `.dvp` | `00-索引.md`, `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md` (structure / section comments / device comments / instruction table), `程序速览.md`, optional `程序解读.md` |
-| `.smart` / `.smartlib` | `00-目录.md` (read this first), `程序.lad` (native LAD text ladder, topology source), `速读.md` (address read/write navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md`, `程序速览.md`, `元素记录.tsv` (index stream), `符号地址.tsv`, `分析.md`, `记录.json`, `字符串全录.txt` |
-| `.hmismart` | `HMI解码报告.md`, `00-格式说明.md`, `10-画面.tsv`, `11-元件.tsv`, `12-文本.tsv`, `13-变量.tsv`, `14-对象类型.tsv`, `15-屏上文本.tsv`, `16-地址对照.tsv`; binary-scan output when no LocalDB |
+| `.smart` / `.smartlib` | `00-目录.md` (read this first), `程序.lad` (native LAD text ladder, topology source), `速读.md` (address read/write navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md`, `程序速览.md`, `元素记录.tsv` (index stream for native-verified blocks), `地址出现.tsv` (occurrence index across all blocks, occurrence only), `库调用实参.tsv` (connected arguments of multi-line library call boxes), `符号地址.tsv`, `分析.md`, `记录.json`, `字符串全录.txt` |
+| `.hmismart` | `HMI解码报告.md`, `00-格式说明.md`, `10-画面.tsv`, `11-元件.tsv`, `12-文本.tsv`, `13-变量.tsv`, `14-对象类型.tsv`, `15-屏上文本.tsv`, `16-地址对照.tsv`, `17-元件变量.tsv` (object-property tag bindings), `18-事件脚本引用.tsv`, `19-报警引用.tsv`, `20-调度引用.tsv`; binary-scan output when no LocalDB |
 | `.fsprj` | `画面.tsv`, `控件.tsv`, `控件地址.tsv`, `变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` plus screen/control (or tag/alarm/strategy) JSON |
 | `.emtp` / `.exob` | `HMI解码/HMI解码报告.md` + `00-格式说明.md`, `10-画面.tsv`, `11-文字对象.tsv`, `12-报警事件.tsv`, `13-文字库.tsv`, `08-统计.json` |
@@ -162,7 +162,7 @@ python assets/codesys-tools/smart_context.py <decoded dir> --address <addr>    #
 
 - CoDeSys: `pous/` holds readable sources only (`METHOD` and `ACTION` are restored from their own containers); raw strings that cannot be reliably restored are moved to `raw/` as evidence only. `语义索引.json` records object kinds, ownership, calls, callers, declared symbols and read/write points; `地址索引.csv` is derived from the same index.
 - Delta DVP: one line per network in `速读.md` gives section name, main actions and written/read addresses; every instruction lives in `语义索引.json`. `?name`, `?CMP(relation)` and unrecognised records remain inferred or undecided.
-- Siemens SMART: `程序.lad` is the native LAD text ladder (source for topology, series/parallel structure and contact polarity); `速读.md`, `语义索引.json`, `地址索引.csv` and `元素记录.tsv` are derived from a flat index stream for address read/write lookup only, never for parallel topology, and use native block and network numbers. Unverified library blocks or multi-line library-call networks are listed in `00-目录.md`. `记录.json` remains the raw record index for analysis tools.
+- Siemens SMART: `程序.lad` is the native LAD text ladder (source for topology, series/parallel structure and contact polarity); `速读.md`, `语义索引.json`, `地址索引.csv` and `元素记录.tsv` cover only native-verified blocks for address read/write lookup (never parallel topology), using native block and network numbers. `地址出现.tsv` lists where an address occurs across all blocks (including unverified library blocks) without judging read/write, and `库调用实参.tsv` lists connected arguments of multi-line library call boxes by native pin labels. Use `smart-ladder-elements` for read/write judgement on native-verified blocks (normal inputs read, outputs written; pointer inputs such as DataPtr and unmatched calls marked undecided; unverified blocks outside the verdict with compile-record occurrences listed separately). Unverified library blocks or multi-line library-call networks are listed in `00-目录.md`. `记录.json` remains the raw record index for analysis tools.
 - Re-decode after the project changes: old indexes expire, and re-decoding clears stale files in `pous/` and `raw/`.
 
 ## Sidebar overview
@@ -281,7 +281,7 @@ npm pack --dry-run            # inspect package contents (node_modules and publi
 index.js                     plugin entry: tool and command registration, format dispatch, SMART decoder, quick-read and semantic-index wiring
 hmi.js                       HMI decoding module (tools/commands/skill registration, called by index.js)
 ladder.js                    ladder rendering module (off by default, /ladder on; called by index.js)
-assets/decode-pack.mjs       decoded-output writer (indexes, tables, records; SMART writes native text ladder to 程序.lad and derived index stream to 元素记录.tsv)
+assets/decode-pack.mjs       decoded-output writer (indexes, tables, records; SMART writes native text ladder to 程序.lad, derived index stream to 元素记录.tsv, plus 地址出现.tsv and 库调用实参.tsv)
 assets/smart-native-lad.mjs  native LAD cell topology and text-ladder renderer (shared by smart-lad, ladder-auto and decode pack)
 assets/smart-lad.mjs         legacy flat-sequence parser (compatibility reference only, not a topology source)
 assets/smart-opcal.mjs       comparison-instruction syntax check script (used by smart-opcal)
@@ -312,7 +312,7 @@ assets/dpa-edit-workflow.md  direct `.dpa` control-address editing rules (skill 
 assets/diascreen-tools/dpa_tools.py  `.dpa` control-address list/set/check implementation (used by dpa-edit)
 assets/delta-dvp-edit-workflow.md  direct Delta `.dvp` editing rules (skill body)
 assets/dvp-tools/dvp_edit.py  Delta `.dvp` comment / equal-length swap / static check implementation (used by dvp-edit and `/dvp-edit-check`)
-assets/hmismart-db.mjs      .hmismart database direct read (attach LocalDB, screens/objects/texts/tags)
+assets/hmismart-db.mjs      .hmismart database direct read (attach LocalDB, screens/objects/texts/tags/bindings/scripts/alarms/jobs)
 assets/hmismart-db.ps1      PowerShell half of the above (copy + attach + dump TSVs)
 assets/hmismart-decode.mjs  .hmismart binary-scan fallback (structure tables + .data names/bindings)
 assets/hmismart-report.mjs  .hmismart human-readable report (screens/tags/connections)

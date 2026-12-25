@@ -11,7 +11,7 @@
 // 符号.tsv 与子程序接口.tsv 都是「名字↔地址」，并成 符号地址.tsv；解码报告.md 降为指路页。
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildSmartNativeArtifacts } from './smart-native-lad.mjs'
+import { buildSmartNativeArtifacts, collectSmartCallArgs } from './smart-native-lad.mjs'
 const B = (s) => Buffer.byteLength(s, 'utf8')
 const off4 = (o) => String(o || '').replace(/^0x/, '').toUpperCase()
 const num = (n) => Number(n || 0).toLocaleString('en-US')
@@ -112,6 +112,38 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   let recTxt = recLines.join('\n') + '\n'
   fs.writeFileSync(path.join(out, '元素记录.tsv'), recTxt, 'utf8')
 
+  // ── AI 件：地址出现（编译侧全量记录归并：地址｜块｜条数｜记录名）──
+  // 只回答「这个地址在哪些块的操作数里出现过」，含原生 LAD 未校验的库块内部记录；
+  // 不判读写、不表达拓扑。用于核对「某地址是否只出现在一个块里」这类覆盖性问题。
+  const appear = new Map()
+  const plainAddr = /^(SM|[IQMVTSC])([XBWDL])?\d+(?:\.\d+)?$/i
+  for (const r of records) {
+    const seen = new Set()
+    for (const o of (r.operands || [])) {
+      const a = String(o || '').trim().toUpperCase()
+      if (!plainAddr.test(a) || seen.has(a)) continue
+      seen.add(a)
+      if (!appear.has(a)) appear.set(a, new Map())
+      const byBlock = appear.get(a)
+      if (!byBlock.has(r.pou)) byBlock.set(r.pou, new Map())
+      const byInstr = byBlock.get(r.pou)
+      const instr = String(r.instr || '?')
+      byInstr.set(instr, (byInstr.get(instr) || 0) + 1)
+    }
+  }
+  const areaRank = { I: 0, Q: 1, M: 2, V: 3, S: 4, T: 5, C: 6, SM: 7 }
+  const addrKey = (a) => { const m = /^(SM|[IQMVTSC])(?:[XBWDL])?(\d+)/.exec(a); return m ? [areaRank[m[1]], Number(m[2]), a] : [99, 0, a] }
+  const appearLines = ['地址\t块\t条数\t记录名']
+  for (const a of [...appear.keys()].sort((x, y) => { const kx = addrKey(x), ky = addrKey(y); return kx[0] - ky[0] || kx[1] - ky[1] || kx[2].localeCompare(ky[2]) })) {
+    for (const [b, byInstr] of appear.get(a)) {
+      const n = [...byInstr.values()].reduce((s, v) => s + v, 0)
+      const names = [...byInstr.entries()].map(([k, v]) => v > 1 ? `${k}×${v}` : k).join(' ')
+      appearLines.push(`${a}\t${b}\t${n}\t${names}`)
+    }
+  }
+  const appearTxt = appearLines.join('\n') + '\n'
+  fs.writeFileSync(path.join(out, '地址出现.tsv'), appearTxt, 'utf8')
+
   // ── AI 件：符号地址（用户变量＋系统符号＋子程序参数，合并一张表）──
   const symLines = ['种类\t名字\t地址\t类型']
   for (const s of (userSyms || [])) symLines.push(`用户变量\t${s.name}\t${s.addr}\t`)
@@ -146,6 +178,21 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
     nativeNote = `原生 LAD 文字图未生成（${native.reason}），程序.lad 仅留未校验说明`
     fs.writeFileSync(path.join(out, '程序.lad'), `# ${nativeNote}\n`, 'utf8')
   }
+  // ── AI 件：多行库调用盒的连接实参（含由引脚触点驱动的 BOOL 输入、输出引脚）──
+  // 引脚名与方向取自原生引脚单元（左列标签=输入、右列标签=输出、引脚行左侧触点=引脚触点）；
+  // 工程自带库块的接口表只补类型，缺失时类型留空；引脚与实参数目对不上时才按原顺序列并标未校验。
+  let callTxt = '块\t网络\t调用\t引脚\t方向\t类型\t实参\t来源\n'
+  try {
+    const callInfo = collectSmartCallArgs(smartPath, { interfaces: blockIfaces || [] })
+    if (callInfo.ok) {
+      const lines = ['块\t网络\t调用\t引脚\t方向\t类型\t实参\t来源']
+      for (const c of callInfo.calls) for (const row of c.rows) lines.push([c.block, c.net, c.name, row.pin, row.dir, row.type || '', row.value, row.source].join('\t'))
+      callTxt = lines.join('\n') + '\n'
+    }
+  } catch { /* 失败留表头，不影响其它产物 */ }
+  fs.writeFileSync(path.join(out, '库调用实参.tsv'), callTxt, 'utf8')
+  const callCount = Math.max(0, callTxt.split('\n').filter(Boolean).length - 1)
+
   // ── 网络数：原生可读块用工程原生网络总数（含空网络编号）；未校验块不给数 ──
   const netOf = {}
   if (native.ok) for (const v of native.verified) netOf[v.name] = v.networks
@@ -160,8 +207,8 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   const unverifiedBlocks = blocks.filter(b => netOf[b] === undefined)
   if (native.ok) {
     dir += `- 原生 LAD 文字图：已从原生单元还原 ${native.verified.length} 块；网络号＝工程编号（从 1 起，空网络保留编号、整块出图时省略空网络）\n`
-    if (unverifiedBlocks.length) dir += `- 原生 LAD 未校验块：${unverifiedBlocks.join('、')}（库块或版本不支持；程序.lad 与元素记录不含这些块）\n`
-    if (native.issues?.length) dir += `- 原生 LAD 未出图网络（多行库调用盒，拓扑未校验，不出文字图；地址索引仍收其中已识别的读写）：${native.issues.map(x => String(x).replace(/:.*$/, '')).join('、')}\n`
+    if (unverifiedBlocks.length) dir += `- 原生 LAD 未校验块：${unverifiedBlocks.join('、')}（库块或版本不支持；程序.lad 与元素记录不含这些块，只能查 地址出现.tsv）\n`
+    if (native.issues?.length) dir += `- 原生 LAD 未出图网络（多行库调用盒，拓扑未校验，不出文字图；连接实参见 库调用实参.tsv，元素记录只收其中已识别的触点/线圈/其他单元）：${native.issues.map(x => String(x).replace(/:.*$/, '')).join('、')}\n`
   } else {
     dir += `- 原生 LAD 未校验：${native.reason}；程序.lad 只有未校验说明，不拿旧平铺序列画图\n`
   }
@@ -175,7 +222,9 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   }
   dir += `\n## 怎么查（按问题挑一条，别整份读文件）\n\n`
   dir += `- **AI 先读 速读.md**：地址读写定位导航（由 语义索引.json 派生）；只回答谁写谁读、在哪个网络，拓扑与触点极性以程序.lad为准\n`
-  dir += `- 某地址谁写谁读 → \`smart-ladder-elements\` addr=VD20（一批用逗号）；定位点在元素记录.tsv/地址索引.csv\n`
+  dir += `- 某地址谁写谁读 → \`smart-ladder-elements\` addr=VD20（一批用逗号）；按原生已校验块判定，未校验块不在判定范围\n`
+  dir += `- 判某地址是否只在某个块出现、有没有被别的块碰过 → 查 地址出现.tsv（全块出现索引，含未校验库块；只证出现，不判读写；库调用连接实参另见 库调用实参.tsv）\n`
+  dir += `- 查 MBUS_CTRL / MBUS_MSG / AXIS0_* 等库调用盒接了哪些实参（含 DataPtr 等） → 读 库调用实参.tsv（块\\t网络\\t调用\\t引脚\\t方向\\t类型\\t实参\\t来源）；按原生引脚标签映射，接口表只补类型，引脚与实参数目对不上才标未校验\n`
   dir += `- 看某块某网络的串并联、分支、边沿、盒实参 → \`ladder-auto\` 或 \`smart-lad\`，block=<块名> net=<原生网络号>；或直接读程序.lad 对应 Network\n`
   dir += `- 读拓扑只看程序.lad或上面两个工具；元素记录.tsv是原生单元派生的地址索引指令流，不用于讲并联结构\n`
   dir += `- 子程序内部结构（参数/盒链/调用点）→ \`smart-pou-structure\` pou=<块名>\n`
@@ -183,7 +232,9 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   dir += `- 字节级核对（排查用，出偏移）→ \`smart-net-trace\` / \`smart-box-pins\`\n`
   dir += `\n## 文件（要什么读什么）\n\n| 文件 | 大小 | 用途 | 读不读 |\n|---|---|---|---|\n`
   if (ladTxt) dir += `| 程序.lad | ${num(sizeOf('程序.lad'))} B | 原生 LAD 文字梯形图：逐块逐网络还原真实串并联/多分支/触点极性/盒实参 | 讲逻辑、讲拓扑读它，按 ## 块名与 Network 原生号定位 |\n`
-  dir += `| 元素记录.tsv | ${num(B(recTxt))} B | 原生单元派生的索引流：块\\t网络\\t指令\\t操作数；只供速读/地址索引统计读写角色 | 查地址、查读写点用；不用于讲并联拓扑 |\n`
+  dir += `| 元素记录.tsv | ${num(B(recTxt))} B | 原生单元派生的索引流：块\\t网络\\t指令\\t操作数；只覆盖已校验出图的块，供速读/地址索引统计读写角色 | 查地址、查读写点用；不用于讲并联拓扑 |\n`
+  dir += `| 地址出现.tsv | ${num(B(appearTxt))} B | 编译侧全量记录归并：地址\\t块\\t条数\\t记录名；覆盖全部块（含未校验库块内部记录），只证出现 | 判某地址是否只在某块出现、核对覆盖范围时读它；不判读写 |\n`
+  dir += `| 库调用实参.tsv | ${num(B(callTxt))} B | 多行库调用盒的连接实参：块\\t网络\\t调用\\t引脚\\t方向\\t类型\\t实参\\t来源（${callCount} 行）；按原生引脚标签映射，引脚与实参数目对不上的标未校验 | 查 MBUS_MSG 的 DataPtr、Done/Error 等实际连接时读它 |\n`
   dir += `| 符号地址.tsv | ${num(B(symTxt))} B | 名字↔地址（含子程序参数） | grep 名字 |\n`
   dir += `| 分析.md | ${num(B(anaTxt))} B | 信号流/空闲段/静态体检等算出来的结论 | 要结论时读 |\n`
   dir += `| 记录.json | ${num(sizeOf('记录.json'))} B | 旧版原始记录索引（含模板头/引脚续段，供兄弟工具按字段取；不是指令清单） | AI 不读 |\n`
@@ -195,13 +246,13 @@ export function writeSmartPack({ out, projName, fingerprint, container, version,
   let nav = `# ${projName || '(未命名)'} · 解码产物\n\n`
   nav += `- 源文件指纹: ${fingerprint.file} ${num(fingerprint.size)} B / ${fingerprint.mtime}（用前先核对；不一致＝已过期）\n`
   nav += `- **先读 00-目录.md**（块表＋怎么查＋文件清单）；本页只是指路，已不再写全量报告。\n`
-  nav += `- 文件：程序.lad（原生 LAD 文字梯形图：看串并联拓扑与触点极性）／元素记录.tsv（原生单元派生的索引指令流，只供读写定位、不表达拓扑）／符号地址.tsv（名字↔地址）／分析.md（结论）／记录.json（旧版原始索引，仅供兄弟工具）／字符串全录.txt（检索）\n`
+  nav += `- 文件：程序.lad（原生 LAD 文字梯形图：看串并联拓扑与触点极性）／元素记录.tsv（原生单元派生的索引指令流，只供读写定位、不表达拓扑；只覆盖已校验块）／地址出现.tsv（编译侧全块地址出现索引，只证出现、不判读写）／库调用实参.tsv（多行库调用盒连接实参，按原生引脚标签映射；接口表只补类型，对不上的标未校验）／符号地址.tsv（名字↔地址）／分析.md（结论）／记录.json（旧版原始索引，仅供兄弟工具）／字符串全录.txt（检索）\n`
   nav += `- 原生 LAD 未校验的块或网络在 00-目录.md 明示，不出文字图。\n`
   fs.writeFileSync(path.join(out, '解码报告.md'), nav, 'utf8')
 
   const sizes = {
-    '00-目录.md': B(dir), '程序.lad': B(ladTxt), '元素记录.tsv': B(recTxt), '符号地址.tsv': B(symTxt), '分析.md': B(anaTxt),
+    '00-目录.md': B(dir), '程序.lad': B(ladTxt), '元素记录.tsv': B(recTxt), '地址出现.tsv': B(appearTxt), '库调用实参.tsv': B(callTxt), '符号地址.tsv': B(symTxt), '分析.md': B(anaTxt),
   }
-  const total = B(dir) + B(ladTxt) + B(recTxt) + B(symTxt) + B(anaTxt)
+  const total = B(dir) + B(ladTxt) + B(recTxt) + B(appearTxt) + B(callTxt) + B(symTxt) + B(anaTxt)
   return { sizes, total }
 }

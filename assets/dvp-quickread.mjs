@@ -872,6 +872,7 @@ export function buildSmartQuickRead(outDir, projectPath) {
     '- **用途边界**：本表只做地址读写定位；它由原生单元派生的平铺索引流统计，**不表达串并联、多分支、触点极性**。讲逻辑、讲拓扑读 `程序.lad`（原生 LAD 文字梯形图），或按网络取 `ladder-auto` / `smart-lad`。',
     '- 要某网络的索引项：`smart_context.py <解码目录> --network <块名> --net <原生网络号>` 或 `--block <块名>`；查地址谁写谁读：`--address <地址>`；查符号：`--symbol <符号名>`。',
     '- `语义索引.json` 收索引指令、写读点与符号表；`地址索引.csv` 由它派生；两者都只服务读写定位。`元素记录.tsv`是这份索引的来源表，不是梯形图。', '',
+    '- **覆盖范围**：本页、语义索引与地址索引只依据 `元素记录.tsv` 的原生可读块；原生未校验块（库块等）的内部代码不在其中。多行库调用盒的连接实参见 `库调用实参.tsv`（按原生引脚单元的标签与方向映射，接口表只补类型；引脚与实参数目对不上才按原顺序列实参并标未校验）。要判某地址是否只在某个块出现，查 `地址出现.tsv`（编译侧全块出现索引，只证出现、不判读写）。', '',
     '| 块/网络 | 主要动作 | 写 | 读 |', '|---|---|---|---|',
   ]
   for (const b of blocksOut) for (const n of b.nets) md.push(`| ${mdCell(n.title)} | ${mdCell(n.actions)} | ${mdCell(listCell(n.writes))} | ${mdCell(listCell(n.reads))} |`)

@@ -102,6 +102,194 @@ for (const [en, zh] of Object.entries(FINAL)) {
   try { fs.unlinkSync(path.join(outDir, en)) } catch {}
 }
 
+/* ---------- 2b. 元件 → 变量绑定（从动态属性 blob 内嵌的变量 GUID 反查） ----------
+ * 一个 IO 域的 PropertyTag 属性在 HmiDynamicTable 里有自己的 Id（= HmiBasicTable 的属性对象），
+ * ByteBlob 里按 .NET Guid 的字节序存放它绑定的变量对象 Id。这里把 blob 转成十六进制串直接找变量 GUID，
+ * 再沿 属性 → 元件 → 画面 的父子链还原归属；不解析整份序列化格式，避免依赖版本细节。 */
+function readRaw(name) {
+  const p = path.join(outDir, name)
+  if (!fs.existsSync(p)) return []
+  return fs.readFileSync(p, 'utf8').split(/\r?\n/).filter(l => l.length).slice(1).map(l => l.split('\t'))
+}
+function guidNetHex(guid) {
+  const h = String(guid || '').replace(/-/g, '').toLowerCase()
+  if (!/^[0-9a-f]{32}$/.test(h)) return ''
+  return h.slice(6, 8) + h.slice(4, 6) + h.slice(2, 4) + h.slice(0, 2)
+    + h.slice(10, 12) + h.slice(8, 10) + h.slice(14, 16) + h.slice(12, 14) + h.slice(16)
+}
+const rawBasic = readRaw('18-basic.tsv')
+const rawDyn = readRaw('17-dyn.tsv')
+const objById = new Map()
+for (const r of rawBasic) objById.set(r[0], { id: r[0], name: r[1] || '', parent: r[2] || '', type: r[3] || '' })
+const childrenOf = new Map()
+for (const o of objById.values()) {
+  if (!o.parent) continue
+  if (!childrenOf.has(o.parent)) childrenOf.set(o.parent, [])
+  childrenOf.get(o.parent).push(o)
+}
+const addrOfTag = new Map()
+for (const r of (DATA['16-tagaddr.tsv']?.rows || [])) if (r[0]) addrOfTag.set(r[0], { addr: r[1] || '', dtype: r[2] || '' })
+const tagByHex = new Map()
+for (const o of objById.values()) {
+  if (o.type !== '1179361025' || !o.name) continue
+  const key = guidNetHex(o.id)
+  if (key) tagByHex.set(key, { name: o.name, ...(addrOfTag.get(o.name) || {}) })
+}
+/* 画面元件的显示文字（给脚本宿主补个可读标签；只取屏上实际文本） */
+const itemText = new Map()
+for (const r of (DATA['12-text.tsv']?.rows || [])) {
+  const zh = String(r[3] || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+  if (r[0] && r[2] && zh && !itemText.has(`${r[0]}|${r[2]}`)) itemText.set(`${r[0]}|${r[2]}`, zh)
+}
+
+/* 17-元件变量：PropertyTag 属性 blob 内按 .NET Guid 字节序内嵌的变量 Id → 变量名/地址 */
+const bindingSet = new Set()
+const bindings = []
+for (const r of rawDyn) {
+  const [propId, subtype, , , hexRaw] = r
+  const hex = String(hexRaw || '').toLowerCase()
+  if (!hex || String(subtype || '').includes('EventScript')) continue
+  const prop = objById.get(propId)
+  if (!prop) continue
+  let item = null, screen = null
+  let cur = objById.get(prop.parent)
+  for (let depth = 0; cur && depth < 6; depth++) {
+    if (cur.type === '-1426153460' && !item) item = cur
+    if (cur.type === '1687591545') { screen = cur; break }
+    cur = objById.get(cur.parent)
+  }
+  for (const [key, tag] of tagByHex) {
+    if (!hex.includes(key)) continue
+    const row = { screen: screen?.name || '', item: item?.name || prop.parent || '', prop: prop.name || '', tag: tag.name, addr: tag.addr || '', dtype: tag.dtype || '' }
+    const k = [row.screen, row.item, row.prop, row.tag, row.addr].join('\t')
+    if (bindingSet.has(k)) continue
+    bindingSet.add(k)
+    bindings.push(row)
+  }
+}
+bindings.sort((a, b) => a.screen.localeCompare(b.screen, 'zh') || a.item.localeCompare(b.item, 'zh', { numeric: true }) || a.prop.localeCompare(b.prop) || a.tag.localeCompare(b.tag, 'zh'))
+writeTsv('17-元件变量.tsv', ['画面', '元件', '属性', '变量名', '地址', '数据类型'], bindings.map(b => [b.screen, b.item, b.prop, b.tag, b.addr, b.dtype]))
+
+/* ---------- 2c. 事件脚本引用（EventScript → HmiFunctionList → 函数条目 → 参数实例） ---------- */
+function asciiRuns(hex) {
+  const bytes = Buffer.from(String(hex || ''), 'hex')
+  const runs = []
+  let cur = ''
+  for (const b of bytes) {
+    if (b >= 32 && b < 127) cur += String.fromCharCode(b)
+    else { if (cur.length >= 3) runs.push(cur); cur = '' }
+  }
+  if (cur.length >= 3) runs.push(cur)
+  return runs
+}
+function eventNameOf(hex) {
+  const runs = asciiRuns(hex)
+  const i = runs.indexOf('ParentProperties')
+  if (i >= 0) {
+    const n = runs.slice(i + 1).find(x => !/^(DynamicState|Enabled|HmiSubType|DynamicType)/.test(x))
+    if (n) return n
+  }
+  return runs.find(x => /^(On[A-Z]|ChangeValue|SwitchOn|SwitchOff|GenerateScreen)/.test(x)) || ''
+}
+function ownerOfScript(prop) {
+  const cur = objById.get(prop.parent)
+  if (!cur) return { kind: '', host: '', hostText: '', screen: '' }
+  let screen = ''
+  let p = cur
+  for (let d = 0; p && d < 8; d++) { if (p.type === '1687591545') { screen = p.name; break } p = objById.get(p.parent) }
+  const kind = cur.type === '-1426153460' ? '元件' : cur.type === '1179361025' ? '变量' : cur.type === '1687591545' ? '画面' : `对象(${cur.type})`
+  const hostText = kind === '元件' ? (itemText.get(`${screen}|${cur.name}`) || '') : ''
+  return { kind, host: cur.name || '', hostText, screen }
+}
+const funcMap = new Map(readRaw('19-func.tsv').map(r => [r[0], { id: r[0], functionId: r[1] || '', position: r[2] || '', functionType: r[3] || '' }]))
+const paramMap = new Map(readRaw('20-param.tsv').map(r => [r[0], { id: r[0], type: r[1] || '', valueId: r[2] || '', position: r[3] || '' }]))
+const paramsByOwner = new Map()
+for (const p of paramMap.values()) {
+  const ob = objById.get(p.id)
+  if (!ob) continue
+  if (!paramsByOwner.has(ob.parent)) paramsByOwner.set(ob.parent, [])
+  paramsByOwner.get(ob.parent).push(p)
+}
+const scriptIds = new Set()
+let scriptFuncCount = 0
+const scriptRefs = []
+for (const r of rawDyn) {
+  const [propId, subtype, , scriptObj, hexRaw] = r
+  if (!String(subtype || '').includes('EventScript') || !scriptObj) continue
+  const prop = objById.get(propId)
+  if (!prop || !objById.has(scriptObj)) continue
+  const entries = (childrenOf.get(scriptObj) || []).filter(o => o.type === '511234746')
+  if (!entries.length) continue
+  scriptIds.add(scriptObj)
+  const owner = ownerOfScript(prop)
+  const eventName = eventNameOf(hexRaw)
+  for (const e of entries) {
+    const f = funcMap.get(e.id)
+    if (!f || !f.functionId) continue
+    const sysObj = objById.get(f.functionId)
+    let fnName = sysObj?.name || ''
+    if (!fnName || fnName === 'HmiSystemFunction') fnName = `系统函数(${f.functionId.slice(0, 8)})`
+    scriptFuncCount++
+    const ps = (paramsByOwner.get(e.id) || []).slice().sort((a, b) => (Number(a.position) || 9999) - (Number(b.position) || 9999))
+    for (const p of ps) {
+      let refType = '', refName = '', addr = ''
+      if (p.type === '1179361025') {
+        const b = objById.get(p.valueId)
+        if (!b) continue
+        refType = '变量'; refName = b.name; addr = addrOfTag.get(b.name)?.addr || ''
+      } else if (p.type === '1687591545') {
+        const b = objById.get(p.valueId)
+        if (!b) continue
+        refType = '画面'; refName = b.name
+      } else continue
+      scriptRefs.push({ hostKind: owner.kind, host: owner.host, hostText: owner.hostText, screen: owner.screen, event: eventName, fn: fnName, fnPos: f.position, paramPos: p.position, refType, refName, addr })
+    }
+  }
+}
+scriptRefs.sort((a, b) => a.screen.localeCompare(b.screen, 'zh') || a.host.localeCompare(b.host, 'zh', { numeric: true }) || a.event.localeCompare(b.event) || (Number(a.fnPos) || 9999) - (Number(b.fnPos) || 9999) || (Number(a.paramPos) || 9999) - (Number(b.paramPos) || 9999) || a.refName.localeCompare(b.refName, 'zh'))
+writeTsv('18-事件脚本引用.tsv', ['宿主类型', '宿主', '宿主文字', '所属画面', '事件', '函数', '函数序号', '参数序号', '引用类型', '引用对象', '地址'], scriptRefs.map(x => [x.hostKind, x.host, x.hostText, x.screen, x.event, x.fn, x.fnPos, x.paramPos, x.refType, x.refName, x.addr]))
+
+/* ---------- 2d. 报警引用（位报警 / 模拟量报警） ---------- */
+function cleanMsg(s) { return String(s || '').replace(/<[^>]+>/g, '').trim() }
+function tagInfoById(id) { const b = objById.get(id); return b ? { name: b.name || '', addr: addrOfTag.get(b.name)?.addr || '' } : { name: '', addr: '' } }
+function bitVal(v) { const n = Number(v); return v === '' || !Number.isFinite(n) || n >= 2147483647 ? '' : String(v) }
+const alarmRows = []
+const rawBitMsg = readRaw('21-bitmsg.tsv')
+for (const r of rawBitMsg) {
+  // Id, TriggerBitNumber, TriggerTagId, MessageClassId, MessageGroupId, MessageNumber, DefaultTextId, DefaultText, AckReadBitNumber, AckReadTagId, AckWriteBitNumber, AckWriteTagId
+  const [id, trigBit, trigTag, , , msgNo, , textRaw, arBit, arTag, awBit, awTag] = r
+  if (!trigTag && !(Number(msgNo) > 0) && !textRaw) continue
+  const tr = tagInfoById(trigTag), ar = tagInfoById(arTag), aw = tagInfoById(awTag)
+  alarmRows.push(['位报警', msgNo || '', tr.name, tr.addr, bitVal(trigBit), cleanMsg(textRaw), ar.name, ar.addr, bitVal(arBit), aw.name, aw.addr, bitVal(awBit), ''])
+}
+for (const r of readRaw('22-analogmsg.tsv')) {
+  // Id, TriggerTagId, LimitType, LimitId, Delay, MessageClassId, MessageNumber, DefaultTextId, DefaultText
+  const [id, trigTag, limType, limId, delay, , msgNo, , textRaw] = r
+  if (!trigTag && !(Number(msgNo) > 0) && !textRaw) continue
+  const tr = tagInfoById(trigTag)
+  const note = [limType ? `限值类型=${limType}` : '', limId ? `限值标识=${limId}` : '', delay ? `延迟=${delay}` : ''].filter(Boolean).join('；')
+  alarmRows.push(['模拟量报警', msgNo || '', tr.name, tr.addr, '', cleanMsg(textRaw), '', '', '', '', '', '', note])
+}
+writeTsv('19-报警引用.tsv', ['报警类型', '消息号', '触发变量', '触发地址', '触发位', '消息文本', '确认读变量', '确认读地址', '确认读位', '确认写变量', '确认写地址', '确认写位', '备注'], alarmRows)
+
+/* ---------- 2e. 作业/调度（HmiJobTable；变量关联只认可核实的 TimerId 或 HmiTagTable.JobNumber） ---------- */
+const rawTagJobs = readRaw('24-tagjobs.tsv')
+const jobRows = []
+for (const r of readRaw('23-jobs.tsv')) {
+  // JobId, Comment, CycleType, CycleId, Mode, Weekday, ScheduleTime, TimerType, TimerId
+  const [jobId, comment, cycleType, cycleId, mode, weekday, sched, timerType, timerId] = r
+  const jobName = objById.get(jobId)?.name || comment || ''
+  let linkedVar = '', linkedAddr = ''
+  if (timerId) { const t = tagInfoById(timerId); if (t.name) { linkedVar = t.name; linkedAddr = t.addr } }
+  const note = []
+  if (weekday) note.push(`星期=${weekday}`)
+  if (rawTagJobs.length) note.push(`另有${rawTagJobs.length}个变量带采集作业号（HmiTagTable.JobNumber），本表作业不带作业号`)
+  jobRows.push([jobId, jobName, sched || '', mode || '', cycleType || '', cycleId || '', timerType || '', timerId || '', linkedVar, linkedAddr, note.join('；')])
+}
+writeTsv('20-调度引用.tsv', ['作业标识', '作业名', '调度时间', '触发模式', '周期类型', '周期标识', '定时器类型', '定时器标识', '关联变量', '关联地址', '说明'], jobRows)
+
+for (const n of ['17-dyn.tsv', '18-basic.tsv', '19-func.tsv', '20-param.tsv', '21-bitmsg.tsv', '22-analogmsg.tsv', '23-jobs.tsv', '24-tagjobs.tsv']) { try { fs.unlinkSync(path.join(outDir, n)) } catch {} }
+
 /* ---------- 3. 屏上文本：去重 + 多屏合并 ---------- */
 const text = DATA['12-text.tsv'].rows.map(r => ({
   screen: r[0] || '', folder: r[1] || '', item: r[2] || '',
@@ -151,6 +339,7 @@ for (const t of text) {
 }
 const screenRank = [...byScreen.entries()].sort((a, b) => b[1] - a[1])
 
+const alarmTagNames = new Set(alarmRows.flatMap(r => [r[2], r[6], r[9]]).filter(Boolean))
 const stat = {
   file: src, size: fs.statSync(src).size,
   pageSize: 8192,
@@ -160,6 +349,15 @@ const stat = {
   uniqueTexts: merged.size,
   uniqueChinese: zhOnly.length,
   tags: tags.length,
+  elementTagBindings: bindings.length,
+  boundTags: new Set(bindings.map(b => b.tag + '|' + b.addr)).size,
+  eventScripts: scriptIds.size,
+  eventScriptFunctions: scriptFuncCount,
+  eventScriptRefs: scriptRefs.length,
+  alarms: alarmRows.length,
+  alarmTags: alarmTagNames.size,
+  jobs: jobRows.length,
+  jobTagLinks: rawTagJobs.length,
   screensWithChinese: byScreen.size,
   generatedAt: new Date().toISOString(),
 }
@@ -224,6 +422,10 @@ md.push(`- 画面：**${stat.screens}** 个（其中 ${stat.screensWithChinese} 
 md.push(`- 元件：**${stat.items}** 条`)
 md.push(`- 文本对象：**${stat.textRows}** 条；去重后 **${stat.uniqueTexts}** 句，含中文 **${stat.uniqueChinese}** 句`)
 md.push(`- 变量：**${stat.tags}** 个`)
+md.push(`- 元件变量绑定：**${stat.elementTagBindings}** 条（涉及 **${stat.boundTags}** 个变量；只统计画面元件属性里实际引用到的）`)
+md.push(`- 事件脚本：**${stat.eventScripts}** 个脚本，函数调用 **${stat.eventScriptFunctions}** 次，变量/画面引用 **${stat.eventScriptRefs}** 条（只列变量/画面实参，常量与无引用的系统函数不列）`)
+md.push(`- 报警：**${stat.alarms}** 条有效配置，涉及 **${stat.alarmTags}** 个变量（位报警 + 模拟量报警）`)
+md.push(`- 作业/调度：**${stat.jobs}** 条（触发配置表里能核实的变量关联 **${stat.jobTagLinks}** 个）`)
 md.push('')
 md.push('## 二、文本最多的画面')
 md.push('')
@@ -235,6 +437,10 @@ md.push('- 要逐条看屏上文字：读 `12-文本.tsv`（画面｜元件｜�
 md.push('- 要拿去翻译的清单：读 `15-屏上文本.tsv`（已去重，同一句多屏用「、」合并）')
 md.push('- 要核对画面结构：读 `10-画面.tsv` / `11-元件.tsv`')
 md.push('- 要按地址反查屏变量（地址｜数据类型｜采集周期｜站名）：读 `16-地址对照.tsv`')
+md.push('- 要查哪个画面元件绑了哪个变量（画面｜元件｜属性｜变量名｜地址｜数据类型）：读 `17-元件变量.tsv`；脚本、报警、调度的引用分别在 18、19、20 表')
+md.push('- 要查事件脚本引用了哪些变量/画面（宿主类型｜宿主｜宿主文字｜所属画面｜事件｜函数｜函数序号｜参数序号｜引用类型｜引用对象｜地址）：读 `18-事件脚本引用.tsv`')
+md.push('- 要查报警引用（位报警/模拟量报警｜消息号｜触发变量/地址/位｜消息文本｜确认读变量｜确认写变量）：读 `19-报警引用.tsv`')
+md.push('- 要查作业/调度配置（调度时间｜触发模式｜周期｜定时器｜关联变量/地址｜说明）：读 `20-调度引用.tsv`；没有变量关联的作业如实留空')
 md.push('- 坐标可判元件是否落在屏内；但屏尺寸要自己确认（`HmiScreenTable.ScreenDeviceType` 只给型号，不给分辨率）')
 fs.writeFileSync(path.join(outDir, 'HMI解码报告.md'), md.join('\n') + '\n', 'utf8')
 

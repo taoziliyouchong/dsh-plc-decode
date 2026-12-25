@@ -211,6 +211,59 @@ GROUP BY ObjTypeCode
 ORDER BY COUNT(1) DESC
 "@
 
+    # Binding / script / alarm / job raw inputs. Node turns them into 17..20-*.tsv and deletes these temp files.
+    # Core two (dynamic properties + object tree) are needed by element-tag binding; the rest are optional so an
+    # older .hmismart schema without one of them still decodes the base artifacts.
+    try { Write-Tsv "17-dyn.tsv" @"
+SELECT Id, HmiSubType, DynamicType, ScriptHmiObjectId,
+       CONVERT(varchar(max), CAST(ByteBlob AS varbinary(max)), 2) AS hex_blob
+FROM HmiDynamicTable
+"@ } catch { Write-Host ("skip 17-dyn: " + $_.Exception.Message) }
+
+    try { Write-Tsv "18-basic.tsv" @"
+SELECT ObjId, ObjName, ParentId, ObjTypeCode
+FROM HmiBasicTable
+WHERE Deleted = 0
+"@ } catch { Write-Host ("skip 18-basic: " + $_.Exception.Message) }
+
+    try { Write-Tsv "19-func.tsv" @"
+SELECT Id, FunctionId, Position, FunctionType
+FROM HmiFunctionListEntryTable
+"@ } catch { Write-Host ("skip 19-func: " + $_.Exception.Message) }
+
+    try { Write-Tsv "20-param.tsv" @"
+SELECT Id, HmiObjectValueType, HmiObjectValueId, Position
+FROM HmiParameterInstanceTable
+"@ } catch { Write-Host ("skip 20-param: " + $_.Exception.Message) }
+
+    try { Write-Tsv "21-bitmsg.tsv" @"
+SELECT m.Id, m.TriggerBitNumber, m.TriggerTagId, m.MessageClassId, m.MessageGroupId, m.MessageNumber,
+       m.DefaultTextId, CAST(t.Language0 AS nvarchar(max)) AS DefaultText,
+       m.AcknowledgementReadBitNumber, m.AcknowledgementReadTagId,
+       m.AcknowledgementWriteBitNumber, m.AcknowledgementWriteTagId
+FROM HmiBitMessageTable m
+LEFT JOIN HmiTextTable t ON t.Id = m.DefaultTextId
+"@ } catch { Write-Host ("skip 21-bitmsg: " + $_.Exception.Message) }
+
+    try { Write-Tsv "22-analogmsg.tsv" @"
+SELECT m.Id, m.TriggerTagId, m.LimitType, m.LimitId, m.Delay, m.MessageClassId, m.MessageNumber,
+       m.DefaultTextId, CAST(t.Language0 AS nvarchar(max)) AS DefaultText
+FROM HmiAnalogMessageTable m
+LEFT JOIN HmiTextTable t ON t.Id = m.DefaultTextId
+"@ } catch { Write-Host ("skip 22-analogmsg: " + $_.Exception.Message) }
+
+    try { Write-Tsv "23-jobs.tsv" @"
+SELECT JobId, Comment, CycleType, CycleId, Mode, Weekday, ScheduleTime, TimerType, TimerId
+FROM HmiJobTable
+"@ } catch { Write-Host ("skip 23-jobs: " + $_.Exception.Message) }
+
+    try { Write-Tsv "24-tagjobs.tsv" @"
+SELECT t.TagId, b.ObjName, t.JobNumber
+FROM HmiTagTable t
+LEFT JOIN HmiBasicTable b ON b.ObjId = t.TagId
+WHERE t.JobNumber IS NOT NULL AND t.JobNumber <> 0
+"@ } catch { Write-Host ("skip 24-tagjobs: " + $_.Exception.Message) }
+
 } catch {
     Write-Error ("attach/query failed: " + $_.Exception.Message)
     throw

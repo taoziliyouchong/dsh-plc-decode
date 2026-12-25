@@ -31,7 +31,7 @@
 
 | 文件 | 品牌 | 解出 |
 |---|---|---|
-| `.hmismart` | 西门子 WinCC flexible SMART（Smart Line 屏） | 数据库直读：画面 / 元件 / 文本（带画面归属）/ 变量；本机没有 LocalDB 时退回二进制扫描，只出对象名与无归属文本；旁系 `{{GUID}}.data` 可补变量名、控件名、绑定候选、类型表 |
+| `.hmismart` | 西门子 WinCC flexible SMART（Smart Line 屏） | 数据库直读：画面 / 元件 / 文本（带画面归属）/ 变量，以及元件变量绑定、事件脚本引用、报警引用、作业调度引用；本机没有 LocalDB 时退回二进制扫描，只出对象名与无归属文本；旁系 `{{GUID}}.data` 可补变量名、控件名、绑定候选、类型表 |
 | `.fsprj` 或含 `HMI\Frame` 的目录 | 繁易 FStudio / Flexem | 画面 / 控件 / 控件地址（读 `HMI\System\fs2.s3db` 与 `Bin\fshmi.bin`） |
 | `.nbp` | 欧姆龙 NB-Designer | 画面 / 控件 / 地址（XML 直读） |
 | `.mcp` / `.mcgs` | 昆仑通态 MCGS / LSTP Studio | 画面 / 变量 / 报警 / 策略（Access 库） |
@@ -67,7 +67,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `smart-pou-structure` | 某子程序的内部结构：接口参数（L 区地址 + 类型）、盒级指令链、调用点实参 |
 | `smart-lad` | 连线还原：读 `.smart` 原生 LAD 单元，按块、按原生网络号出文字梯形图（串/并联/多分支、常开/常闭/边沿、线圈、比较与盒实参）；未校验网络明示不画 |
 | `smart-opcal` | 比较指令语法核对：拿同一工程导出的 STL 逐条比对解码器按语法算出的比较助记符 |
-| `smart-ladder-elements` | 元素级读/写判定：某地址（可一批）的每个落点是触点（读）还是写 |
+| `smart-ladder-elements` | 原生 LAD 读/写判定：某地址（可一批）在原生已校验块里的读、写与未判落点（触点／线圈／指令盒 OUT；指针型输入与对不上的库调用记未判），并附未校验块的编译记录出现线索 |
 | `smart-net-trace` | 网络级轨迹：给偏移区间，按顺序列出触点 / 写元件 / 指令盒 / 常数 |
 | `smart-box-pins` | 盒级引脚表：库调用盒（MBUS_CTRL、MBUS_MSG、TON、CTU、MOV_* 等）的「引脚名 = 实参」 |
 | `smart-pin-dump` | 字节级定位：某地址的全部出现位置，或某偏移区间内的操作数记录 |
@@ -111,7 +111,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `/smart-diff <旧> <新>` | SMART 新旧对比 |
 | `/smart-free-space <.smart>` | 地址占用与空闲段 |
 | `/smart-conflict <.smart>` | 地址冲突体检 |
-| `/smart-ladder <.smart> [地址]` | 元素级读/写判定 |
+| `/smart-ladder <.smart> [地址]` | 原生 LAD 读/写判定 |
 | `/smart-lad <.smart> [块名] [原生网络号]` | 连线还原（原生 LAD 文字梯形图） |
 | `/smart-opcal <.smart> <导出.awl>` | 比较指令语法核对 |
 | `/hmi-decode <.hmismart / .fsprj / .nbp / .mcp / .emtp / .exob / .dpa> [输出目录]` | 触摸屏工程解码 |
@@ -145,8 +145,8 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 |---|---|
 | `.project` | `00-索引.md`（先读这份）、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`pous/<对象>.txt`（可读 ST 源码）、`raw/`（原始串证据）、`工程内容报告.md`、`全部字符串.txt`、`对象表.md`、`项目树.md`、`程序速览.md` |
 | `.dvp` | `00-索引.md`、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`（结构 / 段落注释 / 设备注释 / 指令表）、`程序速览.md`、可选 `程序解读.md` |
-| `.smart` / `.smartlib` | `00-目录.md`（先读这份）、`程序.lad`（原生 LAD 文字梯形图，拓扑依据）、`速读.md`（地址读写导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`、`程序速览.md`、`元素记录.tsv`（索引流）、`符号地址.tsv`、`分析.md`、`记录.json`、`字符串全录.txt` |
-| `.hmismart` | `HMI解码报告.md`、`00-格式说明.md`、`10-画面.tsv`、`11-元件.tsv`、`12-文本.tsv`、`13-变量.tsv`、`14-对象类型.tsv`、`15-屏上文本.tsv`、`16-地址对照.tsv`；无 LocalDB 时退回二进制扫描产物 |
+| `.smart` / `.smartlib` | `00-目录.md`（先读这份）、`程序.lad`（原生 LAD 文字梯形图，拓扑依据）、`速读.md`（地址读写导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`、`程序速览.md`、`元素记录.tsv`（原生可读块索引流）、`地址出现.tsv`（全块出现索引，只证出现）、`库调用实参.tsv`（多行库调用盒连接实参）、`符号地址.tsv`、`分析.md`、`记录.json`、`字符串全录.txt` |
+| `.hmismart` | `HMI解码报告.md`、`00-格式说明.md`、`10-画面.tsv`、`11-元件.tsv`、`12-文本.tsv`、`13-变量.tsv`、`14-对象类型.tsv`、`15-屏上文本.tsv`、`16-地址对照.tsv`、`17-元件变量.tsv`（元件属性绑定）、`18-事件脚本引用.tsv`、`19-报警引用.tsv`、`20-调度引用.tsv`；无 LocalDB 时退回二进制扫描产物 |
 | `.fsprj` | `画面.tsv`、`控件.tsv`、`控件地址.tsv`、`变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` + 画面/控件（或变量/报警/策略）JSON |
 | `.emtp` / `.exob` | `HMI解码/HMI解码报告.md` + `00-格式说明.md`、`10-画面.tsv`、`11-文字对象.tsv`、`12-报警事件.tsv`、`13-文字库.tsv`、`08-统计.json` |
@@ -164,7 +164,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 
 - CoDeSys：`pous/` 只放可读源码（`METHOD`、`ACTION` 还原为各自容器），无法可靠还原的原始串分流到 `raw/` 仅作证据；`语义索引.json` 记录对象类型、归属、调用、被调用、声明符号与读写点，`地址索引.csv` 由同一索引派生。
 - 台达 DVP：`速读.md` 每网络一行给段名、主要动作、写/读地址；完整逐条指令在 `语义索引.json`；`?名`、`?CMP(关系)` 与未识别记录仍是推断或未决。
-- 西门子 SMART：`程序.lad` 是原生 LAD 文字梯形图（拓扑、串并联与触点极性看它）；`速读.md`、`语义索引.json`、`地址索引.csv` 与 `元素记录.tsv` 只做地址读写定位（由原生单元派生的索引流派生，不表达并联结构），块号与网络号都是工程原生编号；未校验的库块／多行库盒网络在 `00-目录.md` 明示；`记录.json` 仍是原始记录索引供各分析工具按字段取。
+- 西门子 SMART：`程序.lad` 是原生 LAD 文字梯形图（拓扑、串并联与触点极性看它）；`速读.md`、`语义索引.json`、`地址索引.csv` 与 `元素记录.tsv` 只做原生已校验块的地址读写定位（不表达并联结构），块号与网络号都是工程原生编号；`地址出现.tsv` 覆盖全部块（含未校验库块）只证出现，`库调用实参.tsv` 按原生引脚标签展开多行库调用盒的连接实参；判读写用 `smart-ladder-elements`（原生已校验块判定：普通输入记读、输出记写，DataPtr 等指针输入与对不上的调用记未判；未校验块不在判定范围，另附编译记录出现）；未校验的库块／多行库盒网络在 `00-目录.md` 明示；`记录.json` 仍是原始记录索引供各分析工具按字段取。
 - 工程改动后重新解码，旧索引过期；重新解码会清理 `pous/` 与 `raw/` 的旧缓存。
 
 ## 侧栏速览
@@ -282,7 +282,7 @@ npm pack --dry-run            # 看包里内容（node_modules、publish/ 不应
 index.js                    插件入口：工具与命令注册、四格式分发、SMART 解码器、速读与语义索引接线
 hmi.js                      触摸屏解码模块（工具/命令/技能注册，由 index.js 调用）
 ladder.js                   梯形图模块（默认关闭，/ladder on；由 index.js 调用）
-assets/decode-pack.mjs      解码产物落盘（索引/目录/表格/记录；SMART 程序.lad 写原生文字图、元素记录写派生索引流）
+assets/decode-pack.mjs      解码产物落盘（索引/目录/表格/记录；SMART 程序.lad 写原生文字图、元素记录写派生索引流，另出地址出现与库调用实参表）
 assets/smart-native-lad.mjs 原生 LAD 单元拓扑还原与文字梯形图（smart-lad、ladder-auto 与解码落盘共用）
 assets/smart-lad.mjs        旧平铺指令解析脚本（仅作兼容参考与 pack-ladder 批量旧路，不作拓扑依据）
 assets/smart-opcal.mjs      比较指令语法核对脚本（由 smart-opcal 工具调用）
@@ -314,7 +314,7 @@ assets/dpa-edit-workflow.md  台达 .dpa 控件地址直改规则（技能正文
 assets/diascreen-tools/dpa_tools.py  台达 .dpa 控件地址 list／set／check 实现（由 dpa-edit 调用）
 assets/delta-dvp-edit-workflow.md  台达 .dvp 直接改文件的规则（技能正文）
 assets/dvp-tools/dvp_edit.py  台达 .dvp 批注／等长换格／静态复核实现（由 dvp-edit 与 /dvp-edit-check 调用）
-assets/hmismart-db.mjs      .hmismart 数据库直读（附加 LocalDB 查表，出画面/元件/文本/变量）
+assets/hmismart-db.mjs      .hmismart 数据库直读（附加 LocalDB 查表，出画面/元件/文本/变量/绑定/脚本/报警/调度）
 assets/hmismart-db.ps1      上一条的 PowerShell 半部（复制 + 附加 + 导出 TSV）
 assets/hmismart-decode.mjs  .hmismart 二进制扫描兜底（结构表 + .data 名字/绑定/类型表）
 assets/hmismart-report.mjs  .hmismart 可读报告（画面/变量/连接）
