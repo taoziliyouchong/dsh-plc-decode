@@ -30,6 +30,7 @@ import z from '@deepseek-ai/schemastery'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { writeSmartPack, writeSourcePack } from './assets/decode-pack.mjs'
 import { semanticDiff } from './assets/semantic-diff.mjs'
+import { loadSmartAnalysis, smartTrace, smartScanCheck, smartSemanticSummary } from './assets/smart-analysis.mjs'
 import { analyzeSmartNativeRw } from './assets/smart-native-lad.mjs'
 import { registerHmi } from './hmi.js'
 import { apply as applyLadder, maybeLadderHint } from './ladder.js'
@@ -3121,6 +3122,20 @@ async function resolveAnalyzeDir(ctx, fileArg, exec) {
   throw new Error(`需要 .project 或已解码目录（含 pous\\）: ${raw}`)
 }
 
+/** SMART 只读分析入口：.smart 先解码到归档，已解码目录（含 语义索引.json）直接用。 */
+async function resolveSmartAnalysisDir(fileArg, exec) {
+  const raw = String(fileArg ?? '').trim()
+  if (!raw) throw new Error('需要 .smart 文件或已解码目录（含 语义索引.json）')
+  const abs = resolve(raw)
+  if (existsSync(abs) && existsSync(join(abs, '语义索引.json'))) return abs
+  if (existsSync(abs) && /\.smart$/i.test(abs)) {
+    const r = decodeSmartFile(abs, undefined, sessionBase(exec && exec.agent))
+    return r.outdir
+  }
+  if (!existsSync(abs)) throw new Error(`路径不存在: ${raw}`)
+  throw new Error(`需要 .smart 或已解码目录（含 语义索引.json）: ${raw}`)
+}
+
 // ───────────────────────── 应用注册 ─────────────────────────
 
 /** 随包技能：读取方法论与改法规范。模型不主动调，用户要时点名加载。 */
@@ -3486,13 +3501,14 @@ export function apply(ctx, config = {}) {
   // ── 工具六：SMART 新旧工程对比 ──
   ctx.tools.register({
     name: 'smart-diff-project',
-    description: '对比新旧两个西门子 S7-200 SMART 工程(.smart)，输出逻辑变化报告：块清单差异/主程序调用链对比(调用盒内嵌块名)/I-O 引用对比(按块)/符号表差异。用于"旧机改新机、对比移植、校验改错"类任务。只读，不改动工程文件。',
+    description: '对比新旧两个西门子 S7-200 SMART 工程(.smart)。默认语义化摘要：块内指令增删（去偏移，按指令+操作数多重集）、块增删、符号表新增/移除/改名、顺序与偏移噪音计数；full=true 时输出原块清单/调用链/I-O/符号表完整报告。只读。',
     parameters: {
       type: 'object',
       properties: {
         old: { type: 'string', description: '旧工程 .smart 文件路径（绝对路径或相对工作目录）。' },
         new: { type: 'string', description: '新工程 .smart 文件路径。' },
         outDir: { type: 'string', description: '可选：输出目录；缺省写到「<归档根>\\<新工程所在文件夹名>\\」（归档根默认「解码归档」，可用插件配置 archiveDir 改）。' },
+        full: { type: 'boolean', description: '可选：true 输出原完整对比报告（默认只给语义摘要）' },
       },
       required: ['old', 'new'],
       additionalProperties: false,
@@ -3517,9 +3533,78 @@ export function apply(ctx, config = {}) {
         const ab = resolve(q)
         if (!existsSync(ab)) throw new Error(`文件不存在: ${q}`)
       }
-      const outDir = typeof args.outDir === 'string' && args.outDir.trim() ? resolve(args.outDir.trim()) : undefined
-      const { proceed, report } = smartDiff(resolve(oldP), resolve(newP), outDir, sessionBase(exec?.agent))
-      return { ok: true, text: `${proceed}\n\n${report}` }
+      const oldAbs = resolve(oldP); const newAbs = resolve(newP)
+      if (args.full === true) {
+        const outDir = typeof args.outDir === 'string' && args.outDir.trim() ? resolve(args.outDir.trim()) : undefined
+        const { proceed, report } = smartDiff(oldAbs, newAbs, outDir, sessionBase(exec?.agent))
+        return { ok: true, text: `${proceed}\n\n${report}` }
+      }
+      const o = parseSmartOnce(oldAbs); const n = parseSmartOnce(newAbs)
+      const report = smartSemanticSummary(o, n, { labelOld: oldAbs, labelNew: newAbs })
+      return { ok: true, text: report }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'smart-trace',
+    description: '西门子 S7-200 SMART 输出点条件追溯（第一版，只读，LAD 结构）：给 .smart 或已解码目录与目标地址/符号，列出写入点、原生 LAD 网络拓扑、引用符号（按写入点递归展开）、HMI/外部参数符号、TON/CTU/R_TRIG 等状态时序指令与未解析项；支持 format=json。静态分析：库块内部、间接寻址与未校验块不展开。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '.smart 工程文件或已解码目录（含 语义索引.json 与 程序.lad）' },
+        target: { type: 'string', description: '目标地址（如 Q0.1、M2.1、VW100）或符号表中的符号名' },
+        depth: { type: 'integer', minimum: 0, maximum: 8, description: '可选：引用符号递归展开深度，默认 3' },
+        format: { type: 'string', enum: ['text', 'json'], description: '可选：输出格式，默认 text' },
+      },
+      required: ['file', 'target'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' }, text: { type: 'string' } }, required: ['ok', 'text'], additionalProperties: false },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      try {
+        const dir = await resolveSmartAnalysisDir(args.file, exec)
+        const model = loadSmartAnalysis(dir)
+        const target = String(args.target ?? '').trim()
+        if (!target) throw new Error('target 不能为空：给地址或符号名')
+        const depth = Number.isInteger(args.depth) ? args.depth : 3
+        const fmt = args.format === 'json' ? 'json' : 'text'
+        const res = smartTrace(model, target, Math.max(0, Math.min(depth, 8)), fmt)
+        return { ok: true, text: fmt === 'json' ? JSON.stringify(res, null, 2) : res }
+      } catch (error) {
+        return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'smart-scan-check',
+    description: '西门子 S7-200 SMART 简化版读写审计（第一版，只读）：按主程序→CALL→子程序/中断近似执行顺序，报同周期多写、读先于写、边沿/状态/T-C 多处改写、外部（屏/触摸/HMI/通信）写与程序写同址、只写不读/只读不写；无 Task Configuration 多任务（不做跨任务共享）；支持 format=json。静态近似，不替代编译与实开。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '.smart 工程文件或已解码目录（含 语义索引.json）' },
+        format: { type: 'string', enum: ['text', 'json'], description: '可选：输出格式，默认 text' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' }, text: { type: 'string' } }, required: ['ok', 'text'], additionalProperties: false },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      try {
+        const dir = await resolveSmartAnalysisDir(args.file, exec)
+        const model = loadSmartAnalysis(dir)
+        const fmt = args.format === 'json' ? 'json' : 'text'
+        const res = smartScanCheck(model, fmt)
+        return { ok: true, text: fmt === 'json' ? JSON.stringify(res, null, 2) : res }
+      } catch (error) {
+        return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
+      }
     },
   })
 
@@ -4700,7 +4785,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     const sig = exec && exec.signal ? exec.signal : undefined
     const action = args.action
     if (action === 'address') {
-      if (!args.address || !String(args.address).trim()) throw new Error('address 需要 address 参数：显示地址，如 Y20、M9')
+      if (!args.address || !String(args.address).trim()) throw new Error('address 需要 address 参数：显示地址，如 Y10、M0')
       const r = await runPy(ctx, 'dvp_edit.py', ['address', String(args.address).trim()], process.cwd(), sig, exec, DVP_TOOLS_DIR)
       return { ok: r.ok, text: r.text }
     }
@@ -4758,9 +4843,9 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     }
     if (action === 'add-rung') {
       if (args.rung === undefined || args.rung === null || String(args.rung).trim() === '') {
-        throw new Error('add-rung 需要 rung：指令序列，如 "LD M1000; AND M9; AND M81; AND M101; OUT Y20"（第一版支持 M/X/Y/T 触点与 OUT M/Y 线圈）')
+        throw new Error('add-rung 需要 rung：指令序列，如 "LD M1000; AND M0; AND M1; OUT Y0"（支持 M/X/Y/T 位触点 LD/LDI/AND/ANI/LDP/ANDP/LDF/ANDF 与 OUT/SET/RST 线圈 M/Y；并联/ORB、比较触点、定时器/指令盒请走 add-network 克隆同构行模板）')
       }
-      if (typeof args.rung !== 'string') throw new Error('rung 必须是字符串，如 "LD M1000; AND M9; OUT Y20"')
+      if (typeof args.rung !== 'string') throw new Error('rung 必须是字符串，如 "LD M1000; AND M0; OUT Y0"')
       const dryRun = args.dryRun === true
       let out = ''
       if (!dryRun) {
@@ -4817,14 +4902,46 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
   }
 
   ctx.tools.register({
+    name: 'dvp-signal-map',
+    description: '台达 DVP 只读信号地图（第一版）：从 .dvp 或已解码目录（语义索引）提取编码器比较窗口（C 计数器比较→M 位）、DBON 工位取位、公共条件位、HMI/设定候选、空闲 Y/M/D 样例与可选条件组合（如 自动＋编码器窗＋工位取位→空闲 Y）；支持 format=json。不读 HMI 工程，比较方向与工艺语义需人工确认。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '.dvp 工程文件或已解码目录（含 语义索引.json）' },
+        format: { type: 'string', enum: ['text', 'json'], description: '可选：输出格式，默认 text' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' }, text: { type: 'string' } }, required: ['ok', 'text'], additionalProperties: false },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      try {
+        const raw = String(args.file ?? '').trim()
+        if (!raw) throw new Error('file 不能为空：.dvp 或已解码目录')
+        const abs = resolve(raw)
+        if (!existsSync(abs)) throw new Error(`路径不存在: ${raw}`)
+        const argv = [abs]
+        if (args.format === 'json') argv.push('--format', 'json')
+        const r = await runPy(ctx, 'dvp_signal_map.py', argv, existsSync(abs) && statSync(abs).isDirectory() ? abs : dirname(abs), exec && exec.signal, exec, DVP_TOOLS_DIR)
+        return { ok: r.ok, text: r.text }
+      } catch (error) {
+        return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
+      }
+    },
+  })
+
+  ctx.tools.register({
     name: 'dvp-edit',
-    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；rows 列出各行起始列、列数与起始步号（1 起）；address 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y20↔16）；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；add-network 按同构行模板新增一条网络：克隆 templateRow 行插到 insertAfterRow 之后（默认 END 前），同步更新行表步号与头部已用格子字节数，可只在新增行内换格、可同时写批注；add-rung 指令级新增一条网络：触点（LD/LDI/AND/ANI，M/X/Y/T）＋OUT 线圈（M/Y）直接给显示地址，自动生成 5 字节记录并按步数插入，支持 dryRun 与批注；check 对照基线做静态结构检查、逐行步数与变更范围核对。不支持在已有行内插列/删列、移动或删除行、改头部其它字段。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
+    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；rows 列出各行起始列、列数与起始步号（1 起）；address 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y10↔8）；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；add-network 按同构行模板新增一条网络：克隆 templateRow 行插到 insertAfterRow 之后（默认 END 前），同步更新行表步号与头部已用格子字节数，可只在新增行内换格、可同时写批注；add-rung 指令级新增一条网络：位触点（LD/LDI/AND/ANI，M/X/Y/T）或边沿触点（LDP/ANDP/LDF/ANDF）＋OUT/SET/RST 线圈（M/Y）直接给显示地址，自动生成 5 字节记录并按步数插入，支持 dryRun 与批注；check 对照基线做静态结构检查、逐行步数与变更范围核对。不支持在已有行内插列/删列、移动或删除行、改头部其它字段。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'rows', 'address', 'set-comment', 'patch-records', 'add-network', 'add-rung', 'check'], description: '操作类型' },
         file: { type: 'string', description: '目标 .dvp 路径（address 动作可不填；其余动作必填）' },
-        address: { type: 'string', description: 'address：显示地址，如 Y20、M9、D100；X/Y 按八进制校验' },
+        address: { type: 'string', description: 'address：显示地址，如 Y10、M0、D100；X/Y 按八进制校验' },
         output: { type: 'string', description: 'set-comment／patch-records／add-network 必填；add-rung 非 dryRun 必填：输出的新 .dvp，必须不等于 file' },
         updates: { type: 'object', additionalProperties: { type: 'string' }, description: 'set-comment／add-network／add-rung：{地址: 批注文本}，如 {"D100":"延时设定"}；文本单行且 GBK 可编码，空串删除已有地址批注' },
         changes: {
@@ -4838,7 +4955,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
           },
         },
         baseline: { type: 'string', description: 'check 必填：改动前基线 .dvp 路径（只读）' },
-        rung: { type: 'string', description: 'add-rung：指令序列，如 "LD M1000; AND M9; AND M81; AND M101; OUT Y20"；第一版支持 LD/LDI/AND/ANI 触点（M/X/Y/T）与 OUT 线圈（M/Y）' },
+        rung: { type: 'string', description: 'add-rung：指令序列，如 "LD M1000; AND M0; AND M1; OUT Y0"；支持 LD/LDI/AND/ANI 触点与 LDP/ANDP/LDF/ANDF 边沿触点（M/X/Y/T），以及 OUT/SET/RST 线圈（M/Y）；OR/ORB 并联、比较触点、定时器与指令盒不支持，请走 add-network 克隆同构行模板' },
         dryRun: { type: 'boolean', description: 'add-rung 可选：true 只打印将生成的记录/步数/回读，不写文件' },
         templateRow: { type: 'integer', minimum: 1, description: 'add-network 必填：模板行号（1 起，先用 action=rows 查看本工程各行）；该行必须是非 END 行，新增行逐字节复制它' },
         insertAfterRow: { type: 'integer', minimum: 1, description: 'add-network 可选：插在第几行之后（1 起）；缺省插在 END 行之前（即最后业务行之后）' },
@@ -5167,18 +5284,25 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
 
   ctx.commands.register({
     name: 'smart-diff',
-    description: '对比新旧两个 SMART 工程（块清单/主程序调用链/I-O 引用/符号表差异）',
-    input: { hint: '<旧.smart 路径> <新.smart 路径> [输出目录]' },
+    description: '对比新旧两个 SMART 工程：默认语义化摘要；加 --full 输出原块清单/调用链/I-O/符号表完整报告',
+    input: { hint: '<旧.smart 路径> <新.smart 路径> [输出目录] [--full]' },
     handler: async ({ rawInput, agent }) => {
       try {
-        const parts = splitArgs(rawInput)
+        const rawParts = splitArgs(rawInput)
+        const full = rawParts.includes('--full')
+        const parts = rawParts.filter((x) => x !== '--full')
         if (parts.length < 2) return ({ kind: 'error', text: '用法: /smart-diff <旧.smart 路径> <新.smart 路径> [输出目录]（带空格路径请加引号）' })
         for (const q of parts.slice(0, 2)) {
           if (!existsSync(resolve(q))) return ({ kind: 'error', text: `文件不存在: ${q}` })
         }
-        const outDir = parts[2] ? resolve(parts[2]) : undefined
-        const { proceed, report } = smartDiff(resolve(parts[0]), resolve(parts[1]), outDir, sessionBase(agent))
-        return { kind: 'success', text: `${proceed}\n\n${report}` }
+        const oldAbs = resolve(parts[0]); const newAbs = resolve(parts[1])
+        if (full) {
+          const outDir = parts[2] ? resolve(parts[2]) : undefined
+          const { proceed, report } = smartDiff(oldAbs, newAbs, outDir, sessionBase(agent))
+          return { kind: 'success', text: `${proceed}\n\n${report}` }
+        }
+        const o = parseSmartOnce(oldAbs); const n = parseSmartOnce(newAbs)
+        return { kind: 'success', text: smartSemanticSummary(o, n, { labelOld: oldAbs, labelNew: newAbs }) }
       } catch (error) {
         return ({ kind: 'error', text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT })
       }

@@ -10,7 +10,7 @@
 
 ## 1. 解码流程（标准动作）
 
-1. **调用工具** `plc-decode`（参数 `file` = `.dvp` 路径），一步输出到工作区统一归档目录 `解码归档\<工程文件名>\`：
+1. **调用工具** `plc-decode`（参数 `file` = `.dvp` 路径），一步输出到工作区统一归档目录 `解码归档<工程文件名>`：
    - 文件结构（TypeBegin 块、SMT 程序段数）
    - 段落注释 SegCmt（每段功能说明，含行数）
    - 设备注释 Device Comment（X / Y / D 等 I/O 定义）
@@ -195,3 +195,5 @@ TypeBegin: Initial Value → 程序区 → TypeBegin: Device Comment (GBK 明文
 **这几件事别用错工具**：查器件占用用 free-space，不要拿完整解码报告去数；查某段内容用 nets，不要通读全部；对比新旧用 diff，不要两头各解一遍再人工比对。
 
 **写 `.dvp`**：受控直改用 `dvp-edit`（`list`／`set-comment`／`patch-records`／`check`），改法规范见 `delta-dvp-edit-workflow`；它只写新文件、原件保留，静态检查不等同于 WPLSoft 能打开或编译。
+
+**信号地图**：dvp-signal-map 只读提取编码器比较窗口、DBON 工位取位、公共条件位、HMI/设定候选、空闲地址样例与可选组合；不读 HMI 工程，比较方向与工艺语义需人工确认。

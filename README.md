@@ -26,7 +26,7 @@
 | `57 01 01 00` | 台达 WPLSoft / ISPSoft `.dvp` | 自带 Python 脚本：文件结构 / 段落注释 / 设备注释 / 指令表反汇编 → 语义索引 |
 | `53 48 33 00`（SH3） | 西门子 S7-200 SMART `.smart` 工程 | 内嵌 Node 解码器：块 / 指令记录 / 操作数 / 用户与系统符号表 → 语义索引 |
 | `44 45 4D 00`（DEM） | 西门子 S7-200 SMART `.smartlib` 库 | 内嵌 Node 解码器：库变量与注释流 |
-| 文本首行 `CXProgVer:="…"` 且带 `ResourceCount:=`；或 PKWARE DCL 头（首字节 0/1、次字节 4/5/6）解出同种文本 | 欧姆龙 CX-Programmer `.cxp` / `.cxt` | 内嵌 Node 解码器：PKWARE DCL 解压 + 原生文本解析 → 报告 / 速读 / 变量表 / 指令表 / 助记符参考 / 记录 |
+| 文本首行 `CXProgVer:="…"` 且带 `ResourceCount:=`；或 PKWARE DCL 头（首字节 0/1、次字节 4/5/6）解出同种文本 | 欧姆龙 CX-Programmer `.cxp` / `.cxt` | 内嵌 Node 解码器：PKWARE DCL 解压 + 原生文本解析 → 报告 / 速读 / 变量表 / 指令表 / 助记符参考 / 语义索引 / 记录 |
 
 > 雷赛（Leadshine）用 LeadSysStudio 保存的 `.project` 与 CoDeSys 同格式，走同一条解码链：ST 源码导出到 `pous/<POU>.txt`，可用 `/codesys-check` 做等价编译校验（结构体成员、数组下标、调用存在性、地址唯一、未声明符号）。
 
@@ -80,7 +80,9 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `smart-var-usage` | 变量使用体检：某地址的全部引用点、共用字节的其它地址形式、写入点判定 |
 | `smart-free-space` | 地址占用与空闲段：加功能前选新地址（有符号名的、预留坑都不动） |
 | `smart-conflict` | 地址冲突体检：重叠冲突（真冲突 / 疑似 / 仅登记）+ 连续空间被切碎 |
-| `smart-diff-project` | SMART 新旧工程对比：块清单、主程序调用链、I-O 引用、符号表差异 |
+| `smart-diff-project` | SMART 新旧工程对比：默认语义化摘要（块内指令增删、块增删、符号表新增/移除/改名、顺序与偏移噪音）；`full=true` 输出原块清单/调用链/I-O/符号表完整报告 |
+| `smart-trace` | 西门子 S7-200 SMART 输出点条件追溯（第一版，只读，LAD 结构）：给 `.smart` 或已解码目录与地址/符号，列写入点、原生 LAD 网络拓扑、引用符号（递归展开）、HMI/外部参数符号、TON/CTU/R_TRIG 等时序指令与未解析项；支持 `format=json`；库块内部/间接寻址/未校验块不展开 |
+| `smart-scan-check` | 西门子 S7-200 SMART 简化版读写审计（第一版，只读）：按主程序→CALL→子程序/中断近似执行顺序，报同周期多写、读先于写、边沿/状态/T-C 多处改写、外部（屏/触摸/HMI/通信）写与程序写同址、只写不读/只读不写；无 Task Configuration 多任务（不做跨任务共享）；支持 `format=json` |
 | `codesys-diff-project` | CoDeSys 新旧工程对比：默认语义化摘要（声明按名称对齐的新增／删除／地址／类型／初值／注释变化、逻辑语句增删、纯顺序变化与噪音计数）；`full=true` 仍输出原行级完整报告 |
 | `plc-trace` | CoDeSys ST 第一版输出点条件追溯（只读）：给符号或地址，列出写入点与 IF/ELSIF/ELSE 条件树、递归引用符号、HMI 外部参数、DBON/TON/边沿等状态时序实例与未解析项；支持 `format=json`，库内部／间接寻址不展开 |
 | `plc-scan-check` | CoDeSys ST 第一版任务顺序与读写审计（只读）：按任务挂载与调用关系近似执行顺序，报同周期多写、读先于写、跨任务共享、边沿／状态变量多处改写、外部写与程序写同址、只写不读／只读不写，并单列 HMI 外部参数；支持 `format=json`，不替代编译与实开 |
@@ -107,7 +109,8 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `hmi-hidden-open` | 触摸屏工程软件实开验证（隐藏窗口）：把工程或工程目录复制到临时目录，在独立 Win32 隐藏桌面启动对应组态软件打开临时副本——WinCC flexible SMART（.hmismart）、FStudio（.fsprj）、EasyBuilder Pro（.emtp）、NB-Designer（.nbp）、McgsPro/LSTP（.mcp/.mcgs）、DIAScreen（.dpa），窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；返回是否打开通过、主窗口标题、错误窗口与截图路径。只读临时副本，不改原件；找不到软件或需要管理员权限（UAC）时如实报未通过，不冒充通过 |
 | `dpa-edit` | 台达 DIAScreen `.dpa` 控件变量地址直改（纯二进制，不启动软件）：`list` 只读列画面／元件／现有地址字段，`set` 只改指定元件已有的读写地址字段并写到新文件（不能等于原件），`check` 对照原件复核容器、长度、gzip 与变动范围 |
 | `hmi-autoresize` | 关闭触摸屏工程控件的“按文字/字体自动调整大小”设置（同名异名一起关）：台达 `.dpa` 把每个元件 `AutoResizeByText` 置 0；西门子 `.hmismart` 把屏幕项 `FitToLargest` 置 false（TextField／DateTimeField 缺项补写，因默认开）、`AutoSizing=AdaptBorder` 改 `None`。`scan` 只读统计，`apply` 先备份原件到 `backupDir` 再原地关闭并逐文件回读复核；威纶通 `.emtp` 加密改不了、FStudio/NB/MCGS 无该逐控件设置，会如实说明 |
-| `dvp-edit` | 台达 WPLSoft `.dvp` 受控直改（实验性，不启动软件，输出新文件、原件保留）：`list` 只读定位头部已用格子字节数／列数／行表／Device Comment，`rows` 列出各行起始列／列数／起始步号（1 起），`address` 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y20↔16），`set-comment` 只改 GBK 明文设备批注，`patch-records` 按精确命中数等长换格，`add-network` 按同构行模板新增一条网络（更新行表步号与头部已用格子字节数，可在新行内换格、同时写批注），`add-rung` 用触点（LD/LDI/AND/ANI，M/X/Y/T）＋OUT 线圈（M/Y）显示地址自动生成 5 字节记录并按步数插入（支持 `dryRun` 与批注），`check` 对照基线核对结构、逐行步数与变更范围；能否打开／编译要人用 WPLSoft 实开确认 |
+| `dvp-edit` | 台达 WPLSoft `.dvp` 受控直改（实验性，不启动软件，输出新文件、原件保留）：`list` 只读定位头部已用格子字节数／列数／行表／Device Comment，`rows` 列出各行起始列／列数／起始步号（1 起），`address` 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y10↔8），`set-comment` 只改 GBK 明文设备批注，`patch-records` 按精确命中数等长换格，`add-network` 按同构行模板新增一条网络（更新行表步号与头部已用格子字节数，可在新行内换格、同时写批注），`add-rung` 用位触点（LD/LDI/AND/ANI，M/X/Y/T）或边沿触点（LDP/ANDP/LDF/ANDF）＋OUT/SET/RST 线圈（M/Y）显示地址自动生成 5 字节记录并按步数插入（步长权重：位触点/OUT=1、边沿=2、SET/RST=4；支持 `dryRun` 与批注），`check` 对照基线核对结构、逐行步数与变更范围；能否打开／编译要人用 WPLSoft 实开确认 |
+| `dvp-signal-map` | 台达 DVP 只读信号地图（第一版）：从 `.dvp` 或已解码目录提取编码器比较窗口（C 计数器比较→M 位）、DBON 工位取位、公共条件位、HMI/设定候选、空闲 Y/M/D 样例与可选条件组合（如 自动＋编码器窗＋工位取位→空闲 Y）；文本带来源段/行；支持 `format=json`；不读 HMI 工程，比较方向与工艺语义需人工确认 |
 
 **软件交互默认**：AI 与程序交互一律走隐藏且不主动影响用户操作（独立隐藏桌面／无界面），不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），除非用户特别申明；实开验证入口为 `plc-hidden-open`（PLC）与 `hmi-hidden-open`（触摸屏）。
 
@@ -124,7 +127,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `/codesys-verify <改后工程> [原件]` | 静态体检：记录容器结构、对象成对、任务调用项、持久变量三处、空 VAR 段、新增对象写法；给原件时再比对变量集合与新增对象是否由软件自己写出（`.dvp` 暂不支持） |
 | `/dvp-edit-check <改后.dvp> <基线.dvp>` | 台达 `.dvp` 改后静态复核：对照基线检查头部已用格子字节数、行表不变量、逐行步数（新增/改动行与未变行比对）、变更范围与 Device Comment 文本；不代替 WPLSoft 实开编译 |
 | `/codesys-diff <旧> <新> [--full]` | CoDeSys 新旧对比：默认语义化摘要，加 `--full` 输出原行级完整报告 |
-| `/smart-diff <旧> <新>` | SMART 新旧对比 |
+| `/smart-diff <旧> <新> [--full]` | SMART 新旧对比：默认语义化摘要，加 `--full` 输出原完整报告 |
 | `/smart-free-space <.smart>` | 地址占用与空闲段 |
 | `/smart-conflict <.smart>` | 地址冲突体检 |
 | `/smart-ladder <.smart> [地址]` | 原生 LAD 读/写判定 |
@@ -166,7 +169,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `.project` | `00-索引.md`（先读这份）、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`pous/<对象>.txt`（可读 ST 源码）、`raw/`（原始串证据）、`工程内容报告.md`、`全部字符串.txt`、`对象表.md`、`项目树.md`、`程序速览.md` |
 | `.dvp` | `00-索引.md`、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`（结构 / 段落注释 / 设备注释 / 指令表）、`程序速览.md`、可选 `程序解读.md` |
 | `.smart` / `.smartlib` | `00-目录.md`（先读这份）、`程序.lad`（原生 LAD 文字梯形图，拓扑依据）、`速读.md`（地址读写导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`、`程序速览.md`、`元素记录.tsv`（原生可读块索引流）、`地址出现.tsv`（全块出现索引，只证出现）、`库调用实参.tsv`（多行库调用盒连接实参）、`符号地址.tsv`、`分析.md`、`记录.json`、`字符串全录.txt` |
-| `.cxp` / `.cxt` | `00-索引.md`（先读这份）、`速读.md`（每段每非空梯级一行）、`解码报告.md`（PLC 配置、程序结构、逐梯级助记符全文、统计核对、参考核对）、`变量表.tsv`、`指令表.tsv`、`助记符参考.tsv`、`记录.json`、`工程文本.cxt`（解压文本，系统密码值遮蔽） |
+| `.cxp` / `.cxt` | `00-索引.md`（先读这份）、`速读.md`（每段每非空梯级一行）、`解码报告.md`（PLC 配置、程序结构、逐梯级助记符全文、统计核对、参考核对）、`变量表.tsv`、`指令表.tsv`、`助记符参考.tsv`、`语义索引.json`（符号、梯级指令序列与助记符级读写点）、`记录.json`、`工程文本.cxt`（解压文本，系统密码值遮蔽） |
 | `.hmismart` | `HMI解码报告.md`、`00-格式说明.md`、`10-画面.tsv`、`11-元件.tsv`、`12-文本.tsv`、`13-变量.tsv`、`14-对象类型.tsv`、`15-屏上文本.tsv`、`16-地址对照.tsv`、`17-元件变量.tsv`（元件属性绑定）、`18-事件脚本引用.tsv`、`19-报警引用.tsv`、`20-调度引用.tsv`；无 LocalDB 时退回二进制扫描产物 |
 | `.fsprj` | `画面.tsv`、`控件.tsv`、`控件地址.tsv`、`变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` + 画面/控件（或变量/报警/策略）JSON |
@@ -175,7 +178,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 ### 语义导航怎么查
 
-CoDeSys、台达 DVP、西门子 SMART 三种 PLC 解码后都会生成 `速读.md`、`语义索引.json` 与 `地址索引.csv`（CoDeSys 与台达先读 `速读.md`；西门子 SMART 查地址读写看 `速读.md`、讲串并联拓扑先读 `程序.lad`）；欧姆龙 `.cxp`/`.cxt` 出 `速读.md`、`指令表.tsv` 与 `助记符参考.tsv`（读法见「支持的工程文件」）。要查某个对象、符号、地址或网络的上下文，用随包脚本查索引与源码，不必整本读报告：
+CoDeSys、台达 DVP、西门子 SMART 三种 PLC 解码后都会生成 `速读.md`、`语义索引.json` 与 `地址索引.csv`（CoDeSys 与台达先读 `速读.md`；西门子 SMART 查地址读写看 `速读.md`、讲串并联拓扑先读 `程序.lad`）；欧姆龙 `.cxp`/`.cxt` 出 `速读.md`、`指令表.tsv`、`助记符参考.tsv` 与 `语义索引.json`（符号、梯级指令序列与助记符级读写点；读法见「支持的工程文件」）。要查某个对象、符号、地址或网络的上下文，用随包脚本查索引与源码，不必整本读报告：
 
 ```sh
 python assets/codesys-tools/codesys_context.py <解码目录> --object <对象名>   # 或 --symbol / --address / --task / --list
@@ -186,7 +189,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 - CoDeSys：`pous/` 只放可读源码（`METHOD`、`ACTION` 还原为各自容器），无法可靠还原的原始串分流到 `raw/` 仅作证据；`语义索引.json` 记录对象类型、归属、调用、被调用、声明符号与读写点，`地址索引.csv` 由同一索引派生。
 - 台达 DVP：`速读.md` 每网络一行给段名、主要动作、写/读地址；完整逐条指令在 `语义索引.json`；`?名`、`?CMP(关系)` 与未识别记录仍是推断或未决。
 - 西门子 SMART：`程序.lad` 是原生 LAD 文字梯形图（拓扑、串并联与触点极性看它）；`速读.md`、`语义索引.json`、`地址索引.csv` 与 `元素记录.tsv` 只做原生已校验块的地址读写定位（不表达并联结构），块号与网络号都是工程原生编号；`地址出现.tsv` 覆盖全部块（含未校验库块）只证出现，`库调用实参.tsv` 按原生引脚标签展开多行库调用盒的连接实参；判读写用 `smart-ladder-elements`（原生已校验块判定：普通输入记读、输出记写，DataPtr 等指针输入与对不上的调用记未判；未校验块不在判定范围，另附编译记录出现）；未校验的库块／多行库盒网络在 `00-目录.md` 明示；`记录.json` 仍是原始记录索引供各分析工具按字段取。
-- 欧姆龙 CX-Programmer：按「速读 → 解码报告 → 指令表 / 助记符参考 / 变量表 / 记录」读；助记符参考表只核对词汇归属，不是数值功能码或操作数语义映射。
+- 欧姆龙 CX-Programmer：按「速读 → 解码报告 → 指令表 / 助记符参考 / 变量表 / 语义索引 / 记录」读；`语义索引.json` 记录符号（地址/类型/注释/声明范围）、梯级指令序列与按助记符推断的读写点（非 LD/AND/OR 类按末操作数为写并标 `assumed=true`），不还原完整图形拓扑；助记符参考表只核对词汇归属，不是数值功能码或操作数语义映射。
 - 工程改动后重新解码，旧索引过期；重新解码会清理 `pous/` 与 `raw/` 的旧缓存。
 
 ## 侧栏速览
@@ -231,7 +234,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 | 台达 WPLSoft `.dvp` | 设备批注（变量名、注释）；5 字节程序格的等长换址（同型寄存器、位、常数）；按同构行模板新增一条网络；指令级触点＋OUT 线圈新增（`add-rung`，M/X/Y/T 触点与 M/Y 线圈） | 工具 `dvp-edit` ＋技能 `delta-dvp-edit-workflow` | `check` / `/dvp-edit-check` 核对结构、逐行步数与变更范围，软件实开验证用 `plc-hidden-open`（隐藏窗口），编译由人确认 |
 | 西门子 S7-200 SMART `.smart` | 段落批注；单个 VW 变量标签；LAD 网络串联常闭触点与整数常量实参；克隆网络或用原生模板合成单行 rung 新增程序段 | 工具 `smart-edit` ＋技能 `smart-edit-workflow` | 写后自动解压回读、重解析、核对未改区；软件实开验证用 `plc-hidden-open`（隐藏窗口），编译由人确认 |
 
-分析工具第一版边界：`plc-trace`／`plc-scan-check` 只覆盖 CoDeSys ST（西门子 SMART／台达 DVP 后续再扩）；库函数内部、指针、间接寻址与复杂表达式不展开，结果单列“未解析项”；`plc-scan-check` 的执行顺序由 Task Configuration 与调用关系静态推算，不等于硬件实际时序。台达 `.dvp` 的 WPLSoft 编译与状态栏步数自动读取未做（实开只证明能打开，步数由 `check` 静态核对）；`dvp-signal-map` 信号地图暂未提供，先组合 `dvp-device-usage`／`dvp-nets` 与解码报告。
+分析工具边界：CoDeSys 用 `plc-trace`／`plc-scan-check`（ST，按 Task Configuration 与调用关系静态推算）；西门子 SMART 用 `smart-trace`／`smart-scan-check`（LAD，无多任务，执行顺序按主程序→CALL→子程序/中断近似），`smart-diff-project` 默认语义摘要；库函数/库块内部、指针、间接寻址与复杂表达式不展开，结果单列“未解析项”。台达 DVP 已提供 `dvp-signal-map`（第一版，不读 HMI 工程；语义 diff／输出追溯／读写审计后续再做）；WPLSoft 编译与状态栏步数自动读取未做（实开只证明能打开，步数由 `check` 静态核对）。欧姆龙已产出 `语义索引.json`（符号、梯级指令序列与按助记符推断的读写点，标 `assumed`，不含完整图形拓扑）；A/B/C 三项分析后续再做。
 
 ### 西门子 `.smart`
 

@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 process.env.DSH_OPENCHECK_DIR = join(tmpdir(), 'plc-decode-smoke-opencheck')
 const { apply, inject, name: pluginName } = await import('../index.js')
 
-const EXPECTED_TOOLS = 39
+const EXPECTED_TOOLS = 42
 const EXPECTED_COMMANDS = 23
 
 let failed = 0
@@ -168,11 +168,11 @@ function checkRegistrations() {
   const autoresizeSkill = join(pkgRoot, 'assets', 'hmi-autoresize-workflow.md')
   if (!existsSync(autoresizeSkill)) fail('缺 assets/hmi-autoresize-workflow.md')
   else pass('assets/hmi-autoresize-workflow.md 存在')
-  for (const t of ['plc-trace', 'plc-scan-check']) {
+  for (const t of ['plc-trace', 'plc-scan-check', 'smart-trace', 'smart-scan-check', 'dvp-signal-map']) {
     if (!tools.has(t)) fail(`缺 ${t} 工具`)
     else pass(`${t} 工具存在`)
   }
-  for (const f of ['assets/codesys-tools/codesys_analyze.py', 'assets/semantic-diff.mjs']) {
+  for (const f of ['assets/codesys-tools/codesys_analyze.py', 'assets/semantic-diff.mjs', 'assets/smart-analysis.mjs', 'assets/dvp-tools/dvp_signal_map.py']) {
     if (!existsSync(join(pkgRoot, f))) fail(`缺 ${f}`)
     else pass(`${f} 存在`)
   }

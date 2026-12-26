@@ -10,7 +10,7 @@
           更新头部已用格子字节数与行表步号；可只在新行内换 5 字节格，可同时改批注。
   add-rung 指令级新增一条网络：给触点与 OUT 线圈（显示地址）自动生成 5 字节记录，
           按步数插入一行并更新行表/END/头部；支持 dry-run 与同时写批注。
-  address 校验显示地址并换算内部值（X/Y 按八进制，拒收 8/9；Y20 ↔ 16）。
+  address 校验显示地址并换算内部值（X/Y 按八进制，拒收 8/9；Y10 ↔ 8）。
   check   只读静态复核：基线 vs 改后，检查格式不变量并汇总实际差异。
 
 边界：本工具只改指定文字、等长记录或按同构模板新增行，不支持在已有行内插列/删列、
@@ -57,12 +57,12 @@ def parse_display_addr(text):
     s = str(text or "").strip()
     m = DISPLAY_DEV_RE.match(s)
     if not m:
-        raise DvpError("地址写法不合法: %r（用显示地址，如 M9、Y20、D100）" % (text,))
+        raise DvpError("地址写法不合法: %r（用显示地址，如 M0、Y0、D100）" % (text,))
     dev = m.group(1).upper()
     digits = m.group(2)
     if dev in OCTAL_DEVS:
         if any(ch in "89" for ch in digits):
-            raise DvpError("非法台达 %s 地址（八进制）：%s；%s 号只能 0-7（如 Y20 对应内部值 16）" % (dev, s, dev))
+            raise DvpError("非法台达 %s 地址（八进制）：%s；%s 号只能 0-7（如 Y10 对应内部值 8）" % (dev, s, dev))
         val = int(digits, 8)
     else:
         val = int(digits, 10)
@@ -482,6 +482,17 @@ CONTACT_ENC = {
     "T": (0x16, 0x17, 0x24, 0x17),
 }
 COIL_ENC = {"M": (0x32, 0x05), "Y": (0x32, 0x0A)}
+EDGE_ENC = {
+    # 设备: (上升沿前缀, 类型, 下降沿前缀, 类型)；样本 X6/X5/X7 与 M 边沿验证
+    "M": (0xB4, 0x15, 0xC6, 0x15),
+    "X": (0xB4, 0x19, 0xC6, 0x19),
+    "Y": (0xB4, 0x1A, 0xC6, 0x1A),
+    "T": (0xB2, 0x07, 0xC6, 0x07),
+}
+SET_HEADER = bytes.fromhex("420000d000")
+RST_HEADER = bytes.fromhex("4200070000")
+CONTACT_OPS = ("LD", "LDI", "AND", "ANI", "LDP", "ANDP", "LDF", "ANDF")
+COIL_OPS = ("OUT", "SET", "RST")
 
 
 def _bit_record(prefix, typ, val):
@@ -491,7 +502,7 @@ def _bit_record(prefix, typ, val):
 
 
 def _parse_rung_spec(spec):
-    """接受 'LD M9; AND M81; OUT Y20' 字符串或 {contacts:[{op,addr}], coil:{op,addr}}。"""
+    """接受 'LD M0; AND M1; OUT Y0' 字符串或 {contacts:[{op,addr}], coil:{op,addr}}。"""
     items = []
     if isinstance(spec, str):
         text = spec.replace("\r", ";").replace("\n", ";").replace("，", ";").replace(",", ";")
@@ -499,7 +510,7 @@ def _parse_rung_spec(spec):
         for p in parts:
             toks = p.split()
             if len(toks) != 2:
-                raise DvpError("逻辑项写法不对: %r（每项如 'AND M81'，多项用分号隔开）" % p)
+                raise DvpError("逻辑项写法不对: %r（每项如 'AND M1'，多项用分号隔开）" % p)
             items.append((toks[0].upper(), toks[1]))
     elif isinstance(spec, dict):
         contacts = spec.get("contacts") or []
@@ -517,7 +528,7 @@ def _parse_rung_spec(spec):
             else:
                 raise DvpError("contacts[%d] 必须是 {op,addr} 或字符串" % j)
         if not isinstance(coil, dict):
-            raise DvpError("coil 必须是 {op,addr}（如 {\"op\":\"OUT\",\"addr\":\"Y20\"}）")
+        raise DvpError("coil 必须是 {op,addr}（如 {\"op\":\"OUT\",\"addr\":\"Y10\"}）")
         items.append((str(coil.get("op") or coil.get("kind") or "").upper(), str(coil.get("addr") or coil.get("address") or "")))
     else:
         raise DvpError("rung 必须是字符串或 {contacts, coil}")
@@ -527,10 +538,11 @@ def _parse_rung_spec(spec):
 
 
 def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False):
-    """指令级新增一条网络：触点＋OUT 线圈 → 自动生成 5 字节记录并按步数插入一行。
+    """指令级新增一条网络：位触点＋线圈 → 自动生成 5 字节记录并按步长插入一行。
 
-    第一版仅支持触点 LD/LDI/AND/ANI（设备 M/X/Y/T）与线圈 OUT（M/Y），每条 1 步；
-    行头固定 LD M1000。非 dry-run 写新文件，dry-run 只打印将生成的记录与步数。
+    支持触点 LD/LDI/AND/ANI（1 步）与 LDP/ANDP/LDF/ANDF 边沿（2 步），设备 M/X/Y/T；
+    线圈 OUT（1 步）与 SET/RST（4 步，功能格头+位操作数），设备 M/Y；行头固定 LD M1000（1 步）。
+    并联/ORB 由格子图列/格位置编码，不在本动作生成；比较/定时器/指令盒也不支持，明确报错并指向 add-network。
     """
     data = Path(src).read_bytes()
     if not dry_run:
@@ -541,8 +553,8 @@ def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False)
     items = _parse_rung_spec(rung)
     coil_op, coil_addr = items[-1]
     contacts = items[:-1]
-    if coil_op != "OUT":
-        raise DvpError("add-rung 第一版线圈只支持 OUT（M/Y）；SET/RST 等先用 add-network 模板动作")
+    if coil_op not in COIL_OPS:
+        raise DvpError("add-rung 第一版线圈只支持 OUT/SET/RST（M/Y）；其它线圈或功能指令请用 add-network 克隆同构行模板")
     if not contacts:
         raise DvpError("add-rung 至少需要一个触点")
     if contacts[0][1].upper() == "M1000" and contacts[0][0] in ("LD", "LDI"):
@@ -552,28 +564,48 @@ def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False)
     recs = [LD_M1000]
     shown = ["LD M1000"]
     details = []
+    contact_steps = 0
     for i, (op, addr) in enumerate(contacts):
-        if op not in ("LD", "LDI", "AND", "ANI"):
-            raise DvpError("第%d个触点指令不支持: %r（第一版支持 LD/LDI/AND/ANI）" % (i + 1, op))
-        if i > 0 and op in ("LD", "LDI"):
-            raise DvpError("只有第一个触点可用 LD/LDI，后面串接触点请用 AND/ANI: %r" % (op,))
+        if op in ("OR", "ORI", "ORB", "ANB"):
+            raise DvpError("add-rung 不生成 OR/ORB 并联分支：DVP 的并联由格子图列/格位置编码，线性记录列表不能可靠表达；请用 add-network 克隆工程里同构的并联行模板")
+        if op not in CONTACT_OPS:
+            raise DvpError("第%d个触点指令不支持: %r（第一版支持位触点 LD/LDI/AND/ANI/LDP/ANDP/LDF/ANDF 与 OUT/SET/RST 线圈；比较触点/定时器/指令盒/并联分支请用 add-network 克隆同构行模板）" % (i + 1, op))
+        if i > 0 and op in ("LD", "LDI", "LDP", "LDF"):
+            raise DvpError("只有第一个触点可用 LD/LDI/LDP/LDF，后面串接触点请用 AND/ANI/ANDP/ANDF: %r" % (op,))
         dev, val, canon = parse_display_addr(addr)
         if dev not in CONTACT_ENC:
             raise DvpError("第%d个触点设备不支持: %s（第一版支持 M/X/Y/T）" % (i + 1, dev))
-        no_pre, no_ty, nc_pre, nc_ty = CONTACT_ENC[dev]
-        nc = op in ("LDI", "ANI")
-        recs.append(_bit_record(nc_pre if nc else no_pre, nc_ty if nc else no_ty, val))
-        shown_op = ("LDI" if nc else "LD") if i == 0 else ("ANI" if nc else "AND")
+        if op in ("LDP", "ANDP", "LDF", "ANDF"):
+            rise = op in ("LDP", "ANDP")
+            if dev not in EDGE_ENC:
+                raise DvpError("第%d个边沿触点设备不支持: %s（支持 M/X/Y/T）" % (i + 1, dev))
+            rp, rt, fp, ft = EDGE_ENC[dev]
+            recs.append(_bit_record(rp if rise else fp, rt if rise else ft, val))
+            shown_op = ("LDP" if rise else "LDF") if i == 0 else ("ANDP" if rise else "ANDF")
+            contact_steps += 2
+        else:
+            no_pre, no_ty, nc_pre, nc_ty = CONTACT_ENC[dev]
+            nc = op in ("LDI", "ANI")
+            recs.append(_bit_record(nc_pre if nc else no_pre, nc_ty if nc else no_ty, val))
+            shown_op = ("LDI" if nc else "LD") if i == 0 else ("ANI" if nc else "AND")
+            contact_steps += 1
         shown.append("%s %s" % (shown_op, canon))
         details.append("%s %s（%s 内部值 %d）" % (shown_op, canon, dev, val))
     dev, val, canon = parse_display_addr(coil_addr)
     if dev not in COIL_ENC:
-        raise DvpError("线圈设备不支持: %s（add-rung 第一版 OUT 只支持 M/Y）" % dev)
-    pre, ty = COIL_ENC[dev]
-    recs.append(_bit_record(pre, ty, val))
-    shown.append("OUT %s" % canon)
-    details.append("OUT %s（%s 内部值 %d）" % (canon, dev, val))
-    steps = len(recs)
+        raise DvpError("线圈设备不支持: %s（add-rung 第一版 OUT/SET/RST 只支持 M/Y）" % dev)
+    if coil_op == "OUT":
+        pre, ty = COIL_ENC[dev]
+        recs.append(_bit_record(pre, ty, val))
+        coil_steps = 1
+    else:
+        recs.append(SET_HEADER if coil_op == "SET" else RST_HEADER)
+        recs.append(bytes([0x80, 0x05 if dev == "M" else 0x0A, val & 0xFF, (val >> 8) & 0xFF, 0x00]))
+        coil_steps = 4
+    shown.append("%s %s" % (coil_op, canon))
+    details.append("%s %s（%s 内部值 %d）" % (coil_op, canon, dev, val))
+    steps = 1 + contact_steps + coil_steps
+    cells_n = len(recs)
     L = layout(data)
     entries = L["entries"]
     if entries is None:
@@ -589,8 +621,8 @@ def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False)
         raise DvpError("insert_after_row 必须是 1..%d 的整数（不能插到 END 行之后）" % end_idx)
     insert_idx = insert_after_row
     cells_per_col = COL // CELL
-    k = max(1, (steps + cells_per_col - 1) // cells_per_col)
-    row_raw = b"".join(recs) + b"\x00\x00\x00\x00\x00" * (k * cells_per_col - steps)
+    k = max(1, (cells_n + cells_per_col - 1) // cells_per_col)
+    row_raw = b"".join(recs) + b"\x00\x00\x00\x00\x00" * (k * cells_per_col - cells_n)
     pcol = entries[insert_idx][0]
     insert_step = entries[insert_idx][1]
     new_entries = []
@@ -617,7 +649,7 @@ def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False)
     L2 = layout(new_data)
     if L2["entries"] != new_entries or L2["grid_bytes"] != new_grid_bytes:
         raise DvpError("内部校验失败：重建后的行表/头部不一致，未写文件")
-    print("新增网络（指令级）：步数=%d（行头 LD M1000 + %d 触点 + 1 线圈）" % (steps, len(contacts)))
+    print("新增网络（指令级）：步数=%d（行头 LD M1000 1 步 + 触点 %d 步 + 线圈 %s %d 步；占 %d 格记录）" % (steps, contact_steps, coil_op, coil_steps, cells_n))
     print("逻辑回读:", " → ".join(shown))
     print("地址解析:", "；".join(details))
     print("5 字节记录:", " | ".join(r.hex(" ") for r in recs))
@@ -636,7 +668,7 @@ def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False)
           % (entries[-2][0], entries[-2][0] + k, entries[-2][1], entries[-2][1] + steps))
     if updates:
         print("同时改批注：新增 %d 条，改写 %d 条，删除 %d 条" % (added, changed, removed))
-    print("提示：改后必须跑 check（步数/变更范围），再用 WPLSoft 实开/编译确认。")
+    print("提示：步长权重按已确认样本（位触点/OUT=1，边沿触点=2，SET/RST=4）；改后必须跑 check（步数/变更范围），再用 WPLSoft 实开/编译确认。")
 
 
 def _diff_spans(a, b, limit=12):
@@ -734,7 +766,7 @@ def cmd_check(args):
     print("基线 layout:", fmt_layout(A))
     print("改后 layout:", fmt_layout(B))
     print("步数与变更范围核对（按行记录签名）:")
-    BASIC1 = {"LD", "LDI", "AND", "ANI", "OUT"}
+    NEW_WEIGHTS = {"LD": 1, "LDI": 1, "AND": 1, "ANI": 1, "OUT": 1, "LDP": 2, "LDF": 2, "ANDP": 2, "ANDF": 2, "SET": 4, "RST": 4}
     if A["entries"] is None or B["entries"] is None:
         print("  跳过：行表编码未识别")
     else:
@@ -752,10 +784,11 @@ def cmd_check(args):
             if r[3] is None or _is_end_row(mod_data, B, r):
                 return
             toks = _row_tokens(DD, mod_data, B, r[0], r[1]) if DD else []
-            if toks and all(t.split()[0] in BASIC1 for t in toks):
+            if toks and all(t.split()[0] in NEW_WEIGHTS for t in toks):
                 checked += 1
-                if len(toks) != r[3]:
-                    bad_steps.append((rn + 1, r[3], len(toks)))
+                exp = sum(NEW_WEIGHTS[t.split()[0]] for t in toks)
+                if exp != r[3]:
+                    bad_steps.append((rn + 1, r[3], exp))
             else:
                 skipped += 1
         moved = 0
@@ -787,7 +820,7 @@ def cmd_check(args):
             print("  行记录无增删改（批注/步号等见上）")
         else:
             print("  合计变化行 %d 行；其余行按记录签名一致" % moved)
-        print("  步数核对：已核对%d行（内容未变行比对基线步长；新增/改动且全为位触点/OUT 行按指令数算），跳过%d行（含未核实步长权重的指令），不符%d行" % (checked, skipped, len(bad_steps)))
+        print("  步数核对：已核对%d行（内容未变行比对基线步长；新增/改动且为已确认步长权重指令的行按权重算），跳过%d行（含未核实步长权重的指令），不符%d行" % (checked, skipped, len(bad_steps)))
         for rn, got, exp in bad_steps[:20]:
             print("  行%d: 行表步数=%d，应为=%d（差 %+d）" % (rn, got, exp, got - exp))
         if bad_steps:
@@ -852,7 +885,7 @@ def cmd_add_rung(args):
     elif args.rung:
         spec = args.rung
     else:
-        raise DvpError("必须给 --rung 'LD M9; AND M81; OUT Y20' 或 --rung-json <json>")
+        raise DvpError("必须给 --rung 'LD M0; AND M1; OUT Y0' 或 --rung-json <json>")
     updates = json.loads(Path(args.updates_json).read_text(encoding="utf-8")) if args.updates_json else None
     add_rung(args.file, args.output, spec, args.insert_after_row, updates, args.dry_run)
 

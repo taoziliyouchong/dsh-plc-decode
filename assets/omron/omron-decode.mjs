@@ -511,6 +511,116 @@ function buildIndex(model, meta, stats, files, refAudit) {
  * @param {string} outDir - 归档目录（由调用方按统一规则给出）。
  * @returns {object} { kind, outDir, stats, fingerprint, staleWarn, textSha256 }
  */
+/** 由已解析的 CX-Programmer 模型派生 语义索引.json：符号（地址/类型/注释）、梯级指令序列与按助记符推断的读写点。 */
+function buildSemanticIndex(model, meta, stats) {
+  const devRe = /^(?:CIO)?\d+\.\d+$|^(?:D|T|C|W|H|A|AR|TR|DM|EM|E|S)\d+(?:\.\d+)?$/i
+  const normDev = (raw, op) => {
+    let t = String(raw || '').trim().replace(/^"|"$/g, '')
+    if (!t || t.startsWith('#') || t.startsWith('&') || t.startsWith('%')) return null
+    if (/^\d+$/.test(t)) {
+      if (/^TIM(H|X)?$/i.test(op)) return 'T' + t.padStart(3, '0')
+      if (/^CNT(R|X)?$/i.test(op)) return 'C' + t.padStart(3, '0')
+      return null
+    }
+    if (/^P_[A-Za-z0-9_]+$/.test(t)) return t
+    if (/^\d+\.\d+$/.test(t)) return t
+    if (/^(?:CIO)?\d+\.\d+$/i.test(t)) return t.replace(/^CIO/i, '')
+    if (devRe.test(t)) return t.toUpperCase()
+    return null
+  }
+  const READ_ONLY = /^(LD|LDN|LDNOT|LDI|AND|ANDN|ANDNOT|ANDI|OR|ORN|ORNOT|ORI|NOT|UP|DOWN|CMP|CMPL|ZCP|ZCPL|CP1|CP1L|CP1H|IL|ILC|NOP|END|=|<>|<=|>=|<|>)/i
+  const WRITE_FIRST = /^(OUT|OUTNOT|SET|RSET|KEEP|DIFU|DIFD|PLS|PLF|TIM|TIMH|TIMX|CNT|CNTR|CNTX)$/i
+  const symbols = []
+  const byAddr = new Map(); const byName = new Map()
+  const addSym = (v, scope) => {
+    const addr = String(v.address || '').trim().toUpperCase()
+    const nm = String(v.name || '').trim()
+    const keyA = addr
+    if (addr && byAddr.has(keyA)) return byAddr.get(keyA)
+    if (!addr && nm && byName.has(nm.toUpperCase())) return byName.get(nm.toUpperCase())
+    const s = {
+      name: nm, address: addr, type: String(v.type || ''), scope: scope || String(v.scope || ''),
+      flags: String(v.flags || ''), comment: String(v.comment || ''), writes: [], reads: [], declared: true,
+    }
+    symbols.push(s)
+    if (addr) byAddr.set(keyA, s)
+    if (nm) byName.set(nm.toUpperCase(), s)
+    return s
+  }
+  const resolveDev = (dev) => {
+    const d = String(dev).toUpperCase()
+    return byAddr.get(d) || byName.get(d) || null
+  }
+  const resources = []
+  for (const res of model.resources || []) {
+    const globals = (res.globalVariables || []).map((v) => addSym(v, 'Global')).map((s) => ({ name: s.name, address: s.address, type: s.type, scope: s.scope, comment: s.comment }))
+    const programs = []
+    for (const prog of res.programs || []) {
+      for (const v of prog.localVariables || []) addSym(v, 'Local:' + prog.name)
+      const sections = []
+      for (const sec of prog.sections || []) {
+        const rungs = []
+        for (const rung of sec.programData?.rungs ?? []) {
+          const insOut = []
+          for (let k = 0; k < (rung.instructions || []).length; k++) {
+            const inst = rung.instructions[k]
+            const op = String(inst.name || '').trim().toUpperCase()
+            const ops = []
+            for (const o of inst.operands || []) for (const part of String(o).split(/\s+/)) if (part) ops.push(part)
+            const devs = ops.map((x) => normDev(x, op)).filter(Boolean)
+            const writes = []; const reads = []
+            let assumed = false
+            if (READ_ONLY.test(op)) reads.push(...devs)
+            else if (WRITE_FIRST.test(op)) { if (devs.length) writes.push(devs[0]); reads.push(...devs.slice(1)) }
+            else { assumed = true; if (devs.length) { writes.push(devs[devs.length - 1]); reads.push(...devs.slice(0, -1)) } }
+            const loc = { program: prog.name, section: sec.name, rung: rung.index, line: k + 1 }
+            for (const w of [...new Set(writes)]) {
+              let s = resolveDev(w)
+              if (!s) {
+                const addr = String(w).toUpperCase()
+                s = { name: '', address: addr, type: '', scope: '', flags: '', comment: '', writes: [], reads: [], declared: false }
+                symbols.push(s); byAddr.set(addr, s)
+              }
+              if (!s.writes.some((x) => x.program === loc.program && x.section === loc.section && x.rung === loc.rung && x.line === loc.line)) s.writes.push(loc)
+            }
+            for (const r of [...new Set(reads)]) {
+              let s = resolveDev(r)
+              if (!s) {
+                const addr = String(r).toUpperCase()
+                s = { name: '', address: addr, type: '', scope: '', flags: '', comment: '', writes: [], reads: [], declared: false }
+                symbols.push(s); byAddr.set(addr, s)
+              }
+              if (!s.reads.some((x) => x.program === loc.program && x.section === loc.section && x.rung === loc.rung && x.line === loc.line)) s.reads.push(loc)
+            }
+            insOut.push({
+              line: k + 1, op, raw: String(inst.raw || ''), prefix: String(inst.prefix || ''), code: String(inst.code || ''),
+              operands: ops, reads: [...new Set(reads)], writes: [...new Set(writes)], assumed,
+            })
+          }
+          rungs.push({
+            index: rung.index, comment: rung.comment || '', flags: rung.flags || '',
+            markers: rung.markers ?? null, instructions: insOut,
+          })
+        }
+        sections.push({ name: sec.name, rungCount: rungs.length, rungs })
+      }
+      programs.push({ name: prog.name, taskId: prog.taskId, localVariables: (prog.localVariables || []).map((v) => ({ name: v.name, address: v.address, type: v.type, comment: v.comment })), sections })
+    }
+    resources.push({ name: res.name, globalVariables: globals, programs })
+  }
+  return {
+    schema: 1,
+    plc: 'omron-cx-programmer',
+    project: model.header?.projectName || model.resources?.[0]?.name || '',
+    source: '解码模型派生（变量表/指令表同源；助记符级）',
+    inference: '读写点按助记符类别与操作数位置推断：LD/AND/OR/比较为读；OUT/SET/RSET/TIM/CNT 等首操作数为写；其余功能取末操作数为写、其余为读（标 assumed=true）。未做指令功能语义、间接寻址与完整梯形图拓扑还原。',
+    topology: '梯级为（程序/段/梯级）指令序列，保留 LD/AND/OR/MPS/MRD/MPP/IL/ILC 等助记符、前缀、注释与标记；并联图形结构以解码报告/原工程为准。',
+    stats: { programs: stats.programs, sections: stats.sections, rungs: stats.nonEmptyRungs, instructions: stats.instructions, symbols: symbols.length },
+    symbols,
+    resources,
+  }
+}
+
 export function decodeOmronProject(file, outDir) {
   if (!outDir) throw new Error('缺少输出目录')
   const st = statSync(file)
@@ -546,12 +656,15 @@ export function decodeOmronProject(file, outDir) {
   writeFileSync(join(outDir, '助记符参考.tsv'), refTsv, 'utf8')
   writeFileSync(join(outDir, '解码报告.md'), report, 'utf8')
   writeFileSync(join(outDir, '速读.md'), speed, 'utf8')
+  const semantic = buildSemanticIndex(model, meta, stats)
+  writeFileSync(join(outDir, '语义索引.json'), JSON.stringify(semantic, null, 2), 'utf8')
   const index = buildIndex(model, meta, stats, [
     ['速读.md', '导航：每段每个非空梯级一行（条数、注释、动作摘录）'],
     ['解码报告.md', '全量：工程与 PLC 配置、程序结构、逐梯级助记符全文、统计核对'],
     ['指令表.tsv', '每条助记符一行（程序/段/梯级/行/助记符/指令/功能码/操作数/注释）'],
     ['助记符参考.tsv', '参考核对：每个助记符在 CX-P 现役词表与旧 SYSWIN 表的收录情况'],
     ['变量表.tsv', '全局与局部变量（范围/名称/地址/类型/标志/注释）'],
+    ['语义索引.json', '机读语义底座：符号（地址/类型/注释/声明范围）、读写点（按助记符推断）、梯级指令序列与读写标注'],
     ['记录.json', '机读全量解析结果 + 源文件指纹 + 统计 + 告警'],
     ['工程文本.cxt', '从 .cxp 解压出的 CX-Programmer 文本工程（系统密码值已遮蔽）'],
   ], refAudit)

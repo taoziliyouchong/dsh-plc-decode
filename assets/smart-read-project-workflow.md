@@ -12,8 +12,8 @@
 
 | 头 | 类型 | 容器结构 |
 |---|---|---|
-| `53 48 33 00`（SH3\0） | .smart 工程 | 0x6C 处 u32LE 解压长度，0x70 起 zlib 流 |
-| `44 45 4D 00`（DEM\0） | .smartlib 库 | 0x40 处 u32LE 解压长度，0x44 起 zlib 流；头 0x10 处 16B GUID = 库身份 |
+| `53 48 33 00`（SH30） | .smart 工程 | 0x6C 处 u32LE 解压长度，0x70 起 zlib 流 |
+| `44 45 4D 00`（DEM0） | .smartlib 库 | 0x40 处 u32LE 解压长度，0x44 起 zlib 流；头 0x10 处 16B GUID = 库身份 |
 
 - 库文件 GUID 与工程文件内引用记录吻合（工程里库块调用旁带同一 GUID）——这是「工程引用 → 库文件」的关联证据。
 - 解压用 `zlib.inflateSync`；解压后即内部文档（GBK 编码字符串 + 记录结构）。
@@ -33,7 +33,7 @@
 
 两条记录成对出现：
 
-1. **定义记录**：含指令名（ASCII `\0` 结尾）+ 引脚名（EN / ENO / IN / OUT / First / Slave / Error / Count / DataPtr / Parity / Timeout / Done / Addr…）。
+1. **定义记录**：含指令名（ASCII `0` 结尾）+ 引脚名（EN / ENO / IN / OUT / First / Slave / Error / Count / DataPtr / Parity / Timeout / Done / Addr…）。
 2. **实例记录**：操作数按 `[01 03 01 前缀] + [02 00 type area addr]` **成对**存放——引脚与操作数直接对应，不要独立扫两个列表。
 
 库模板覆盖的指令名：MOV_B / MOV_W / MOV_DW、MUL_I / MUL_DI、ADD_DI / SUB_DI / DIV_DI、INC_W / INC_DW、SHL_DW / WAND_DW、BCD_I / B_I / I_B、TON / TOF / CTU、S_ITR、INT_0、MBUS_CTRL / MBUS_MSG、READ_RTC / SET_RTC、HSC、ENI / DISI、NET_EXE / PID_EXE 等；TON / CTU / ENI / HSC / BCD 这类系统块同样在模板内。
@@ -42,7 +42,7 @@
 
 **用户子程序调用盒**（非库块）内嵌被调块名，格式可靠：
 
-`01 01 00 00 00 <变体> 02 03 01 | E9 03 <xx> 01 00 02 09 03 00 | <块名 GBK>\0`
+`01 01 00 00 00 <变体> 02 03 01 | E9 03 <xx> 01 00 02 09 03 00 | <块名 GBK>0`
 
 - 取 `E9 03` 后 9 字节的 `00 02 09 03 00`，再读 GBK 名即被调块名。
 - `<xx>` 与块序号 / SBR 编号的映射不固定，**不要用 xx 推断块名，只信内嵌 GBK 名**。
@@ -188,7 +188,7 @@
 
 ## 输出
 
-- 默认输出到**工作区统一归档目录** `<工作区>\解码归档\<工程文件名>\`（不写系统临时目录、不污染工程目录；调用方可传 outDir 指定到既有项目子文件夹 / 版本子文件夹）。
+- 默认输出到**工作区统一归档目录** `<工作区>解码归档<工程文件名>`（不写系统临时目录、不污染工程目录；调用方可传 outDir 指定到既有项目子文件夹 / 版本子文件夹）。
 - `.smart` → `解码报告.md`（块 / 指令 / 符号表 / 说明）+ `记录.json`（结构化）+ `字符串全录.txt`（GBK 中文 + ASCII 全文文本，含注释 / 变量名 / 系统说明；查「程序里有没有 XX 内容 / 关键词」直接搜此文件）+ 导航与速读件（见下节）。
 - `.smartlib` → `库解码.md` + `字符串全录.txt`。
 
@@ -212,3 +212,5 @@
 - 查上下文：`python assets/codesys-tools/smart_context.py <解码目录> --network <块名> --net N`（逐条索引项及未判定地址提示）、`--block <块名>`、`--address <地址>` 或 `--symbol <符号名>`、`--list`。网络号是原生编号；要讲逻辑时再按该块该网络用 `ladder-auto`／`smart-lad` 出图或读 `程序.lad`。
 - 核对产物：`python assets/codesys-tools/smart_context.py <解码目录> --check`：块、网络、指令序号，每条索引项写读地址与符号索引双向一致，地址索引角色和计数，速读与目录口径。规则改动同批改这里和回归检查。
 - `程序.lad`（拓扑）、`元素记录.tsv`（索引流）、`程序速览.md`（原生文字图阅读件）各自保留；符号表全部声明保留在语义索引，程序从未引用的符号不列入地址索引。工程改动后重新解码，旧索引过期。
+
+**第一版只读分析**：smart-trace 输出点条件追溯（写入点、LAD 网络、引用符号递归展开、未解析项）；smart-scan-check 简化读写审计（无多任务，主程序→CALL→子程序/中断近似）；smart-diff-project 默认语义摘要（ull=true 保留原报告）。
