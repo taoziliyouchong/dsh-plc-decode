@@ -16,7 +16,7 @@
  *       .emtp / .exob（威纶通 EasyBuilder Pro）
  *       无扩展名但文件头是 01 0F 00 00 的 .hmismart 副本
  *
- * 输出（缺省）：<当前目录>\解码归档\<工程文件名>\HMI解码\
+ * 输出（缺省）：<当前目录>\解码归档\<平台层>\<工程文件名>\HMI解码\
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const script = (f) => path.join(HERE, f)
-const PY = process.env.DSH_PYTHON || 'python'
+const PY = process.env.PLCDECODE_PYTHON || process.env.DSH_PYTHON || 'python'
 
 function usage() {
   console.error('用法: node hmi-auto-decode.mjs <工程文件或工程目录> [输出目录]')
@@ -41,9 +41,6 @@ if (!fs.existsSync(input)) {
   process.exit(2)
 }
 const projectName = path.basename(input, path.extname(input))
-const outDir = args[1]
-  ? path.resolve(args[1])
-  : path.join(process.cwd(), '解码归档', projectName, 'HMI解码')
 
 /** 判定工程类型：目录先判，其次扩展名，最后文件头（.hmismart 副本常被改名） */
 function detect(p) {
@@ -69,7 +66,7 @@ function detect(p) {
 }
 
 function run(cmd, argv, label) {
-  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 1800000, maxBuffer: 64 * 1024 * 1024, windowsHide: true })
+  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 1800000, maxBuffer: 64 * 1024 * 1024, windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONDONTWRITEBYTECODE: '1' } })
   const out = `${r.stdout || ''}${r.stderr || ''}`.trim()
   if (r.status !== 0) {
     throw new Error(`${label} 退出码 ${r.status}\n${out || '(无输出)'}`)
@@ -83,6 +80,10 @@ if (det.kind === 'unknown') {
   console.error('支持: .hmismart / .fsprj(或含 HMI\\Frame 的目录) / .nbp / .mcp / .mcgs / .emtp / .exob')
   process.exit(3)
 }
+const PLATFORM = { hmismart: '西门子HMI', fstudio: '繁易HMI', nb: '欧姆龙HMI', mcgs: '昆仑通态HMI', ebpro: '威纶通HMI' }
+const outDir = args[1]
+  ? path.resolve(args[1])
+  : path.join(process.cwd(), '解码归档', PLATFORM[det.kind] || '其他', projectName, 'HMI解码')
 fs.mkdirSync(outDir, { recursive: true })
 
 let log = ''
@@ -96,7 +97,7 @@ try {
       log = run('node', [script('hmismart-decode.mjs'), det.target, outDir], 'hmismart 二进制扫描')
     }
   } else if (det.kind === 'fstudio') {
-    log = run(PY, [script('fstudio-tables.py'), det.target, outDir], 'FStudio 解码')
+    log = run(PY, ['-B', script('fstudio-tables.py'), det.target, outDir], 'FStudio 解码')
   } else if (det.kind === 'nb') {
     log = run('node', [script('nb-decode.mjs'), det.target, outDir], 'NB-Designer 解码')
   } else if (det.kind === 'mcgs') {
@@ -126,7 +127,7 @@ let xlsx = ''
 if (det.kind === 'hmismart' && !note) {
   try {
     xlsx = path.join(outDir, '屏幕文本.xlsx')
-    run(PY, [script('hmismart-screen-xlsx.py'), outDir, xlsx], '屏幕文本表')
+  run(PY, ['-B', script('hmismart-screen-xlsx.py'), outDir, xlsx], '屏幕文本表')
   } catch (e) {
     xlsx = ''
     console.log('（两列 Excel 生成失败，TSV 仍可用: ' + String(e.message).split('\n')[0] + '）')

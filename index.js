@@ -2822,11 +2822,11 @@ function resolveInput(p) {
 }
 
 /** 解码 .project 到 `<工作区>\解码归档\<工程名>\导出_对比_<ts>`（diff 专用；原写工程旁）。 */
-async function decodeForDiff(ctx, proj, signal, base) {
+async function decodeForDiff(ctx, proj, signal, base, exec) {
   const dir = dirname(proj)
   const outd = join(defaultArchiveDir(proj, base), `导出_对比_${timestamp()}`)
   precreateOutDir(outd)
-  const result = await runPy(ctx, 'read_project.py', [proj, outd], dir, signal)
+  const result = await runPy(ctx, 'read_project.py', [proj, outd], dir, signal, exec)
   if (!result.ok) throw new Error(result.text)
   return outd
 }
@@ -3088,13 +3088,13 @@ export function compareDecodedDirs(oldDir, newDir, opts = {}) {
 }
 
 /** diff 工具核心动作：归一化两个输入并产报告。 */
-async function runDiff(ctx, oldP, newP, signal, base) {
+async function runDiff(ctx, oldP, newP, signal, base, exec) {
   const ro = resolveInput(oldP)
   const rn = resolveInput(newP)
   if (ro.kind === 'invalid') throw new Error(`old 无效：${ro.reason}`)
   if (rn.kind === 'invalid') throw new Error(`new 无效：${rn.reason}`)
-  const decodedOld = ro.kind === 'project' ? await decodeForDiff(ctx, ro.path, signal, base) : ro.path
-  const decodedNew = rn.kind === 'project' ? await decodeForDiff(ctx, rn.path, signal, base) : rn.path
+  const decodedOld = ro.kind === 'project' ? await decodeForDiff(ctx, ro.path, signal, base, exec) : ro.path
+  const decodedNew = rn.kind === 'project' ? await decodeForDiff(ctx, rn.path, signal, base, exec) : rn.path
   const notes = []
   if (ro.kind === 'project') notes.push(`旧工程已解码到：${decodedOld}`)
   if (rn.kind === 'project') notes.push(`新工程已解码到：${decodedNew}`)
@@ -3394,7 +3394,7 @@ export function apply(ctx, config = {}) {
       const oldP = String(args.old ?? '').trim()
       const newP = String(args.new ?? '').trim()
       if (!oldP || !newP) throw new Error('参数 old / new 不能为空')
-      const { notes, report } = await runDiff(ctx, oldP, newP, exec.signal, sessionBase(exec?.agent))
+      const { notes, report } = await runDiff(ctx, oldP, newP, exec.signal, sessionBase(exec?.agent), exec)
       return { ok: true, text: notes.length ? `${notes.join('\n')}\n\n${report}` : report }
     },
   })
@@ -3877,6 +3877,8 @@ let EDITOR_AUTO_CACHE = null
 function registryEditorCandidates() {
   if (process.platform !== 'win32') return { uninstall: [], appPaths: [], assoc: [] }
   const script = String.raw`
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
 $u = @(Get-ItemProperty 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','Registry::HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -match 'LeadSys' } | ForEach-Object { @{ name = $_.DisplayName; location = $_.InstallLocation; icon = $_.DisplayIcon } })
 $ap = @()
@@ -3932,7 +3934,7 @@ function findEditorChecked(explicit) {
         add(join(loc, 'LeadSys Studio.exe'), `注册表 InstallLocation ${loc}`)
       }
       const icon = String(u.icon || '').split(',')[0].replace(/^"|"$/g, '').trim()
-      if (/\.exe$/i.test(icon)) add(icon, `注册表卸载项 ${u.name || 'LeadSys Studio'}`)
+      if (/\.exe$/i.test(icon) && basename(icon).toLowerCase() === 'leadsys studio.exe') add(icon, `注册表卸载项 ${u.name || 'LeadSys Studio'}`)
     }
     for (const v of reg.appPaths) {
       const p = exeFromCommand(v) || String(v || '').trim()
@@ -4278,7 +4280,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         const base = resolve(args.baseline)
         if (!existsSync(base)) throw new Error(`基线不存在: ${args.baseline}`)
         const r = await runPy(ctx, 'check_edit.py', [abs, '--baseline', base, '--only', 'zip-format,openable'], dir,
-          exec && exec.signal ? exec.signal : undefined)
+          exec && exec.signal ? exec.signal : undefined, exec)
         return { ok: r.ok, text: r.text }
       } catch (error) {
         return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
@@ -4875,7 +4877,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         const { kind } = identify(abs)
         if (kind === 'project' || kind === 'dvp') {
           // 注意：原来把 dirname(abs) 当 signal 传（实参错位），且返回值取的是 smart 专用的 proceed → 显示 undefined
-          const r = await decodeCodesysProject(ctx, abs, signal, undefined, outDir, sessionBase(agent))
+        const r = await decodeCodesysProject(ctx, abs, signal, { agent, signal }, outDir, sessionBase(agent))
           return ({ kind: 'success', text: `已解码完成（类型: ${kind}）\n输出目录: ${r.outd}\n${r.text}` })
         }
         if (kind === 'omron-cxp' || kind === 'omron-cxt') {
@@ -4898,10 +4900,10 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     name: 'codesys-read',
     description: '解码 .project / .dvp 工程（.project→ST 源码与报告；.dvp→解码报告）',
     input: { hint: '<工程.project/.dvp 路径>' },
-    handler: async ({ rawInput, signal }) => {
+    handler: async ({ rawInput, signal, agent }) => {
       const [proj] = splitArgs(rawInput)
       try {
-        const { outd, kind, text } = await decodeCodesysProject(ctx, proj, signal)
+        const { outd, kind, text } = await decodeCodesysProject(ctx, proj, signal, { agent, signal }, undefined, sessionBase(agent))
         const tail = kind === 'dvp'
           ? `解码报告在 ${outd}\\解码报告.md`
           : `源码在 ${outd}\\pous\\ 下（看程序读它），索引在 ${outd}\\00-索引.md`
@@ -4916,10 +4918,10 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     name: 'dvp-read',
     description: '解码台达 DVP 工程为结构与指令表报告',
     input: { hint: '<工程.dvp 路径>' },
-    handler: async ({ rawInput, signal }) => {
+    handler: async ({ rawInput, signal, agent }) => {
       const [dvp] = splitArgs(rawInput)
       try {
-        const { text } = await decodeDvpText(ctx, dvp, signal)
+        const { text } = await decodeDvpText(ctx, dvp, signal, { agent, signal })
         return { kind: 'success', text }
       } catch (error) {
         return { kind: 'error', text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
@@ -4938,9 +4940,9 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         if (kind === 'dvp') throw new Error('校验仅支持 .project（CoDeSys V3.5）工程；.dvp 请用 /codesys-read 解码。')
         const outd = join(defaultArchiveDir(abs, sessionBase(agent)), `导出_校验_${timestamp()}`)
         precreateOutDir(outd)
-        const read = await runPy(ctx, 'read_project.py', [abs, outd], dir, signal)
+        const read = await runPy(ctx, 'read_project.py', [abs, outd], dir, signal, { agent, signal })
         if (!read.ok) throw new Error(read.text)
-        const check = await runPy(ctx, 'check_project.py', [join(outd, 'pous')], dir, signal)
+        const check = await runPy(ctx, 'check_project.py', [join(outd, 'pous')], dir, signal, { agent, signal })
         if (!check.ok) throw new Error(check.text)
         return { kind: 'success', text: `校验完成（源码目录 ${outd}）:\n\n${check.text}` }
       } catch (error) {
@@ -4953,7 +4955,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     name: 'codesys-verify',
     description: '静态体检一个 .project 工程：记录容器结构、对象成对、任务调用项、持久变量三处一致、空 VAR 段、新增对象写法；给第二个参数（原件）时再比对变量集合与新增对象是否由软件自己写出（.dvp 暂不支持校验）',
     input: { hint: '<改后.project 路径> [原件.project 路径]' },
-    handler: async ({ rawInput, signal }) => {
+    handler: async ({ rawInput, signal, agent }) => {
       const parts = splitArgs(rawInput)
       try {
         const { abs, dir, kind } = requireProject(parts[0], '用法: /codesys-verify <改后.project 路径> [原件.project 路径]')
@@ -4964,7 +4966,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
           if (!existsSync(orig)) throw new Error(`原件不存在: ${parts[1]}`)
           args.push('--orig', orig)
         }
-        const check = await runPy(ctx, 'check_edit.py', args, dir, signal)
+        const check = await runPy(ctx, 'check_edit.py', args, dir, signal, { agent, signal })
         if (!check.ok) throw new Error(check.text)
         return { kind: 'success', text: `改后体检（${basename(abs)}）：\n\n${check.text}` }
       } catch (error) {
@@ -5024,7 +5026,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
       const [oldP, newP] = splitArgs(rawInput)
       try {
         if (!oldP || !newP) throw new Error('用法: /codesys-diff <旧工程或目录> <新工程或目录>（带空格路径请加引号）')
-        const { notes, report } = await runDiff(ctx, oldP, newP, signal, sessionBase(agent))
+      const { notes, report } = await runDiff(ctx, oldP, newP, signal, sessionBase(agent), { agent, signal })
         return { kind: 'success', text: notes.length ? `${notes.join('\n')}\n\n${report}` : report }
       } catch (error) {
         return { kind: 'error', text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }

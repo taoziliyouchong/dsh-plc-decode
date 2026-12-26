@@ -30,6 +30,7 @@ SPECS = {
         'env': ('WPLSOFT_EXE',),
         'exe_name': 'WPLSoft.exe',
         'relative': (r'Delta Industrial Automation\WPLSoft 2.50\WPLSoft.exe',),
+        'registry_names': ('wplsoft',),
         'markers': ('Delta WPLSoft',),
         'exts': ('.dvp',),
     },
@@ -38,6 +39,8 @@ SPECS = {
         'env': ('MICROWIN_SMART_EXE', 'STEP7_MICROWIN_SMART_EXE'),
         'exe_name': 'MWSmart.exe',
         'relative': (r'Siemens\STEP 7-MicroWIN SMART\MWSmart.exe',),
+        'registry_names': ('step 7-microwin', 'step 7-micro/win', 'microwin smart'),
+        'relative_install': (r'MWSmart.exe', r'STEP 7-MicroWIN SMART\MWSmart.exe', r'Siemens\STEP 7-MicroWIN SMART\MWSmart.exe'),
         'markers': ('STEP 7-Micro/WIN SMART',),
         'exts': ('.smart',),
     },
@@ -46,6 +49,7 @@ SPECS = {
         'env': ('CX_PROGRAMMER_EXE',),
         'exe_name': 'CX-P.exe',
         'relative': (r'OMRON\CX-One\CX-Programmer\CX-P.exe',),
+        'registry_names': ('cx-programmer', 'cx-one'),
         'markers': ('CX-Programmer',),
         'exts': ('.cxp', '.cxt'),
     },
@@ -168,6 +172,88 @@ def install_roots():
     return roots
 
 
+def reg_install_candidates(spec):
+    """从卸载登记项（InstallLocation／DisplayIcon）与 App Paths 找可执行文件候选；只返回存在的路径。"""
+    names = [n.lower() for n in spec.get('registry_names', ())]
+    exe_name = spec.get('exe_name', '')
+    rels = spec.get('relative_install') or (((exe_name,) if exe_name else ()) + tuple(spec.get('relative', ())))
+    out = []
+
+    def add(p):
+        p = str(p or '').strip().strip('"')
+        if p and os.path.exists(p):
+            ap = os.path.abspath(p)
+            if ap not in out:
+                out.append(ap)
+
+    if names:
+        bases = (r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+                 r'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall')
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for base in bases:
+                try:
+                    root = winreg.OpenKey(hive, base, 0, winreg.KEY_READ)
+                except OSError:
+                    continue
+                try:
+                    i = 0
+                    while True:
+                        try:
+                            sub = winreg.EnumKey(root, i)
+                        except OSError:
+                            break
+                        i += 1
+                        try:
+                            sk = winreg.OpenKey(hive, base + '\\' + sub)
+                        except OSError:
+                            continue
+                        try:
+                            try:
+                                dn = str(winreg.QueryValueEx(sk, 'DisplayName')[0] or '')
+                            except OSError:
+                                dn = ''
+                            if not dn or not any(nm in dn.lower() for nm in names):
+                                continue
+                            try:
+                                loc = str(winreg.QueryValueEx(sk, 'InstallLocation')[0] or '').strip()
+                            except OSError:
+                                loc = ''
+                            if loc:
+                                for rel in rels:
+                                    add(os.path.join(loc, rel))
+                            try:
+                                icon = str(winreg.QueryValueEx(sk, 'DisplayIcon')[0] or '').strip()
+                            except OSError:
+                                icon = ''
+                            cand = icon.split(',')[0].strip().strip('"')
+                            if cand.lower().endswith('.exe') and (not exe_name or os.path.basename(cand).lower() == exe_name.lower()):
+                                add(cand)
+                        finally:
+                            try:
+                                winreg.CloseKey(sk)
+                            except OSError:
+                                pass
+                finally:
+                    try:
+                        winreg.CloseKey(root)
+                    except OSError:
+                        pass
+    if exe_name:
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for base in ('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + exe_name,
+                         'SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + exe_name):
+                try:
+                    k = winreg.OpenKey(hive, base)
+                    try:
+                        v = winreg.QueryValue(k, None)
+                    finally:
+                        winreg.CloseKey(k)
+                    add(v)
+                except OSError:
+                    pass
+    return out
+
+
 def resolve_open(kind, copy, explicit_exe):
     spec = SPECS[kind]
     if explicit_exe and os.path.exists(explicit_exe):
@@ -188,6 +274,10 @@ def resolve_open(kind, copy, explicit_exe):
         cand = exe_raw.strip('"')
         if os.path.exists(cand):
             exe = os.path.abspath(cand)
+    if not exe:
+        reg = reg_install_candidates(spec)
+        if reg:
+            exe = reg[0]
     if not exe:
         for root in install_roots():
             for rel in spec['relative']:
@@ -389,7 +479,7 @@ def main():
     exe, cmdline = resolve_open(kind, copy, a.exe)
     if not exe:
         shutil.rmtree(work, ignore_errors=True)
-        res['reason'] = '找不到 %s 可执行文件；传 exe 或设环境变量 %s' % (spec['label'], '/'.join(spec['env']))
+        res['reason'] = '找不到 %s 可执行文件；传 exe 或设环境变量 %s（已查：参数、环境变量、文件关联、注册表 InstallLocation／App Paths、Program Files、PATH）' % (spec['label'], '/'.join(spec['env']))
         print(json.dumps(res, ensure_ascii=False))
         return
     res['exe'] = exe

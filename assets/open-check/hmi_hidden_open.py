@@ -26,6 +26,8 @@ SPECS = {
         'env': ('HMISMART_EXE', 'WINCC_SMART_EXE'),
         'exe_name': 'HmiES.exe',
         'relative': (r'Siemens\SIMATIC WinCC flexible\WinCC flexible SMART V5\HmiES.exe',),
+        'registry_names': ('wincc flexible', 'wincc flexible smart'),
+        'relative_install': (r'HmiES.exe', r'WinCC flexible SMART V5\HmiES.exe', r'WinCC flexible SMART V4\HmiES.exe', r'WinCC flexible SMART V6\HmiES.exe', r'SIMATIC WinCC flexible\WinCC flexible SMART V5\HmiES.exe'),
         'copy': 'file',
         'markers': ('WinCC flexible SMART',),
     },
@@ -35,6 +37,8 @@ SPECS = {
         'env': ('FSTUDIO_EXE',),
         'exe_name': 'FStudio.exe',
         'relative': (r'Flexem\FStudio 3.x\FStudio 3.x\Bin\FStudio.exe',),
+        'registry_names': ('fstudio', 'flexem'),
+        'relative_install': (r'FStudio.exe', r'FStudio 3.x\Bin\FStudio.exe', r'FStudio 3.x\FStudio 3.x\Bin\FStudio.exe', r'Flexem\FStudio 3.x\FStudio 3.x\Bin\FStudio.exe'),
         'copy': 'dir',
         'markers': ('FStudio',),
     },
@@ -44,6 +48,8 @@ SPECS = {
         'env': ('EBPRO_EXE',),
         'exe_name': 'EasyBuilder Pro.exe',
         'relative': (r'EBpro\EasyBuilder Pro.exe',),
+        'registry_names': ('easybuilder pro', 'weintek'),
+        'relative_install': (r'EasyBuilder Pro.exe', r'EBpro\EasyBuilder Pro.exe'),
         'copy': 'file',
         'markers': ('EasyBuilder Pro',),
     },
@@ -53,6 +59,8 @@ SPECS = {
         'env': ('NB_DESIGNER_EXE',),
         'exe_name': 'NB-Designer.exe',
         'relative': (r'OMRON\HMI\NB-Designer.exe',),
+        'registry_names': ('nb-designer', 'nb designer'),
+        'relative_install': (r'NB-Designer.exe', r'OMRON\HMI\NB-Designer.exe'),
         'copy': 'dir',
         'markers': ('NB-Designer', 'NB Designer'),
     },
@@ -61,6 +69,7 @@ SPECS = {
         'exts': ('.mcp', '.mcgs'),
         'env': ('MCGSPRO_EXE',),
         'exe_name': 'McgsSetPro.exe',
+        'registry_names': ('mcgs', 'lstp', '昆仑通态'),
         'relative': (
             r'LSTP_STUDIO_3.5\Program\McgsSetPro.exe',
             r'McgsPro\Program\McgsSetPro.exe',
@@ -73,6 +82,7 @@ SPECS = {
         'exts': ('.dpa',),
         'env': ('DIASCREEN_EXE',),
         'exe_name': 'DIAScreen.exe',
+        'registry_names': ('diascreen',),
         'relative': (
             r'DIAScreen\DIAScreen 1.9\DIAScreen 1.9\DIAScreen.exe',
             r'DIAScreen\DIAScreen 1.8\DIAScreen 1.8\DIAScreen.exe',
@@ -100,6 +110,8 @@ def find_exe(kind, explicit):
             cand = exe_raw.strip('"')
             if cand and os.path.exists(cand):
                 return os.path.abspath(cand)
+    for p in H.reg_install_candidates(spec):
+        return p
     for root in H.install_roots():
         for rel in spec['relative']:
             p = os.path.join(root, rel)
@@ -161,7 +173,7 @@ def main():
         return
     exe = find_exe(kind, a.exe)
     if not exe:
-        res['reason'] = '找不到 %s 可执行文件；传 exe 或设环境变量 %s' % (spec['label'], '/'.join(spec['env']))
+        res['reason'] = '找不到 %s 可执行文件；传 exe 或设环境变量 %s（已查：参数、环境变量、文件关联、注册表 InstallLocation／App Paths、Program Files、PATH）' % (spec['label'], '/'.join(spec['env']))
         print(json.dumps(res, ensure_ascii=False))
         return
     res['exe'] = exe

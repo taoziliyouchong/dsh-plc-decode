@@ -40,7 +40,7 @@ if (!args[0]) {
 const src = path.resolve(args[0])
 if (!fs.existsSync(src)) { console.error('文件不存在: ' + src); process.exit(2) }
 const projectName = path.basename(src, path.extname(src))
-const outDir = path.resolve(args[1] || path.join(process.cwd(), '解码归档', projectName, 'HMI解码'))
+const outDir = path.resolve(args[1] || path.join(process.cwd(), '解码归档', '西门子HMI', projectName, 'HMI解码'))
 fs.mkdirSync(outDir, { recursive: true })
 
 /* ---------- 1. 调 PowerShell 附加数据库并导出 TSV ---------- */

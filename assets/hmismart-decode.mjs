@@ -22,9 +22,9 @@ const args = process.argv.slice(2)
 if (!args[0]) { console.error('用法: node hmismart-decode.mjs <工程文件.hmismart> [输出目录]'); process.exit(1) }
 const src = path.resolve(args[0])
 if (!fs.existsSync(src)) { console.error('文件不存在: ' + src); process.exit(1) }
-// 默认输出：当前工作目录下的「解码归档\<工程名>\HMI解码\」，不写工程目录、不写临时目录
+// 默认输出：当前工作目录下的「解码归档\西门子HMI\<工程名>\HMI解码\」，不写工程目录、不写临时目录
 const projectName = path.basename(src, path.extname(src))
-const outDir = path.resolve(args[1] || path.join(process.cwd(), '解码归档', projectName, 'HMI解码'))
+const outDir = path.resolve(args[1] || path.join(process.cwd(), '解码归档', '西门子HMI', projectName, 'HMI解码'))
 fs.mkdirSync(outDir, { recursive: true })
 
 const buf = fs.readFileSync(src)

@@ -10,7 +10,7 @@
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { writeFileSync, readFileSync, mkdtempSync } from 'node:fs'
+import { writeFileSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -139,10 +139,14 @@ export function netToSpec(no, lines) {
 
 async function renderNet(spec) {
   const dir = mkdtempSync(join(tmpdir(), 'lad-auto-'))
-  const f = join(dir, 'n.json')
-  writeFileSync(f, JSON.stringify(spec), 'utf8')
-  const { stdout } = await pExecFile(process.execPath, [LAD_BRANCHES, f], { encoding: 'utf8', maxBuffer: 4 << 20, windowsHide: true })
-  return stdout.replace(/\s+$/, '')
+  try {
+    const f = join(dir, 'n.json')
+    writeFileSync(f, JSON.stringify(spec), 'utf8')
+    const { stdout } = await pExecFile(process.execPath, [LAD_BRANCHES, f], { encoding: 'utf8', maxBuffer: 4 << 20, windowsHide: true })
+    return stdout.replace(/\s+$/, '')
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
+  }
 }
 
 /**

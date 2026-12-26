@@ -1,6 +1,6 @@
 {
   "name": "dsh-plc-decode",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "在 DSH 里读并受控修改工控工程：把 CoDeSys、台达、西门子 S7-200 SMART、欧姆龙 CX-Programmer 的 PLC 工程（.project/.dvp/.smart/.smartlib/.cxp/.cxt）与常见触摸屏工程解成可读报告、语义导航与结构化表，程序还能在侧栏按块速览；三个解码程序现在都能部分改——CoDeSys .project 可改文本、声明、记录与变量，新增 Action 对象并做地址比较体检；台达 .dvp 可改设备批注、等长替换程序格、按同构行模板新增网络；西门子 .smart 可写段落批注、给未命名 VW 新增变量标签、改 LAD 串联触点与整数常量、克隆或按原生模板新增单行 rung 程序段；另可直改 .dpa 已有控件变量地址，并可扫描、回写 FStudio／WinCC／EBpro 的文本表与文字标签库。规范、参考实现、专用工具与改后体检随包，默认只写新文件、原件保留（EBpro 就地写回须显式开启并自动留 .bak）；软件实开验证默认走独立隐藏桌面、不打扰用户操作，能否被软件打开或编译由人确认。",
   "type": "module",
   "main": "index.js",
