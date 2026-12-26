@@ -33,6 +33,18 @@ function archiveRootOf(root) {
   return isAbsolute(ARCHIVE_ROOT) ? ARCHIVE_ROOT : join(root, ARCHIVE_ROOT)
 }
 
+/** Python 解释器发现器：由主入口注入（与 PLC 侧共用配置／环境变量／DSH 内置运行时发现）。 */
+let pythonResolver = null
+async function pythonInvocation(ctx) {
+  if (typeof pythonResolver !== 'function') return { ok: true, inv: 'python' }
+  try {
+    const py = await pythonResolver(ctx, undefined)
+    return { ok: true, inv: (py && py.inv) || 'python' }
+  } catch (error) {
+    return { ok: false, text: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 /** 解码脚本（插件自带）。 */
 const DECODE_SCRIPT = fileURLToPath(new URL('../assets/codesys-tools/read_project.py', import.meta.url))
 
@@ -393,10 +405,12 @@ async function runDecode(ctx, projectPath, outDir, isDvp = false, root = '') {
   if (shell === undefined || typeof shell.execute !== 'function' || typeof shell.resolve !== 'function') {
     return { ok: false, text: '宿主没有 shell 服务，这一页解不了码' }
   }
+  const py = await pythonInvocation(ctx)
+  if (!py.ok) return { ok: false, text: py.text }
   const midEnv = root ? `$env:PLCDECODE_MIDDLE_DIR=${psq(join(root, '_中间文件'))}; ` : ''
   const command = isDvp
-    ? `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& python -B ${psq(DVP_DECODE)} ${psq(projectPath)} -o ${psq(outDir)}`
-    : `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& python -B ${psq(DECODE_SCRIPT)} ${psq(projectPath)} ${psq(outDir)}`
+    ? `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& ${py.inv} -B ${psq(DVP_DECODE)} ${psq(projectPath)} -o ${psq(outDir)}`
+    : `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& ${py.inv} -B ${psq(DECODE_SCRIPT)} ${psq(projectPath)} ${psq(outDir)}`
   let spec
   try {
     spec = shell.resolve({ command, workdir: dirname(projectPath), timeoutMs: 180_000 })
@@ -409,7 +423,7 @@ async function runDecode(ctx, projectPath, outDir, isDvp = false, root = '') {
   const stderr = result.stderr && typeof result.stderr.text === 'string' ? result.stderr.text.trim() : ''
   if (result.exitCode !== 0) {
     const detail = [stderr, stdout].filter(Boolean).join('\n')
-    return { ok: false, text: `python 退出码 ${result.exitCode}${result.timedOut ? '（超时）' : ''}\n${detail || '(无输出)'}` }
+    return { ok: false, text: `解码失败（退出码 ${result.exitCode}${result.timedOut ? '，超时' : ''}）\n${detail || '(无输出)'}` }
   }
   return { ok: true, text: stdout }
 }
@@ -430,7 +444,10 @@ async function runShell(ctx, command, workdir) {
   const result = await handle.result()
   const stdout = result.stdout && typeof result.stdout.text === 'string' ? result.stdout.text : ''
   const stderr = result.stderr && typeof result.stderr.text === 'string' ? result.stderr.text.trim() : ''
-  if (result.exitCode !== 0) return { ok: false, text: stderr || `退出码 ${result.exitCode}` }
+  if (result.exitCode !== 0) {
+    const detail = [stderr, stdout.trim()].filter(Boolean).join('\n')
+    return { ok: false, text: `${detail || '无输出'}（退出码 ${result.exitCode}${result.timedOut ? '，超时' : ''}）` }
+  }
   return { ok: true, text: stdout }
 }
 
@@ -442,10 +459,13 @@ async function runShell(ctx, command, workdir) {
  * @param {string} outDir - 解码产物目录。
  * @returns {Promise<{ ok: boolean, text: string }>} 结果。
  */
-export async function buildSpeedView(ctx, projectPath, outDir) {
+export async function buildSpeedView(ctx, projectPath, outDir, root = '') {
   const workdir = dirname(projectPath)
-  const nets = await runShell(ctx, `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; & python -B ${psq(DVP_TOOLS)} nets ${psq(projectPath)}`, workdir)
-  if (!nets.ok) return { ok: false, text: `网络明细失败：${nets.text}` }
+  const py = await pythonInvocation(ctx)
+  if (!py.ok) return { ok: false, text: py.text }
+  const midEnv = root ? `$env:PLCDECODE_MIDDLE_DIR=${psq(join(root, '_中间文件'))}; ` : ''
+  const nets = await runShell(ctx, `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& ${py.inv} -B ${psq(DVP_TOOLS)} nets ${psq(projectPath)}`, workdir)
+  if (!nets.ok) return { ok: false, text: `网络明细失败（DVP 网络明细脚本）：${nets.text}` }
 
   const netsFile = join(outDir, '.nets.tmp.md')
   writeFileSync(netsFile, nets.text, 'utf8')
@@ -788,7 +808,7 @@ function handleDecode(ctx, url, res) {
     }
     // 解码完顺手把速览生成出来：台达走段／网络排版，雷赛把 pous 的 ST 拼成同一份文件。
     const built = isDvp
-      ? await buildSpeedView(ctx, projectPath, target.out)
+      ? await buildSpeedView(ctx, projectPath, target.out, root)
       : buildCodesysSpeedView(target.out, projectPath)
     if (!built.ok) {
       sendJson(res, 500, { ok: false, error: built.text })
@@ -824,8 +844,9 @@ function handleDecode(ctx, url, res) {
  * @param {object} ctx - 插件上下文。
  * @returns {void}
  */
-export function apply(ctx, cfg = {}) {
+export function apply(ctx, cfg = {}, opts = {}) {
   if (typeof cfg.archiveDir === 'string' && cfg.archiveDir.trim()) ARCHIVE_ROOT = cfg.archiveDir.trim()
+  if (typeof opts.resolvePython === 'function') pythonResolver = opts.resolvePython
   /**
    * 在指定上下文上挂路由（生命周期跟着那个上下文）。
    * @param {object} scoped - 持有 webServer 的上下文。

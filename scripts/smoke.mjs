@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 process.env.DSH_OPENCHECK_DIR = join(tmpdir(), 'plc-decode-smoke-opencheck')
 const { apply, inject, name: pluginName } = await import('../index.js')
 
-const EXPECTED_TOOLS = 37
+const EXPECTED_TOOLS = 39
 const EXPECTED_COMMANDS = 23
 
 let failed = 0
@@ -168,6 +168,14 @@ function checkRegistrations() {
   const autoresizeSkill = join(pkgRoot, 'assets', 'hmi-autoresize-workflow.md')
   if (!existsSync(autoresizeSkill)) fail('缺 assets/hmi-autoresize-workflow.md')
   else pass('assets/hmi-autoresize-workflow.md 存在')
+  for (const t of ['plc-trace', 'plc-scan-check']) {
+    if (!tools.has(t)) fail(`缺 ${t} 工具`)
+    else pass(`${t} 工具存在`)
+  }
+  for (const f of ['assets/codesys-tools/codesys_analyze.py', 'assets/semantic-diff.mjs']) {
+    if (!existsSync(join(pkgRoot, f))) fail(`缺 ${f}`)
+    else pass(`${f} 存在`)
+  }
   // 欧姆龙解码模块必须可加载
   for (const rel of ['assets/omron/cxp-codec.mjs', 'assets/omron/cxt-parser.mjs', 'assets/omron/instruction-ref.mjs', 'assets/omron/omron-decode.mjs']) {
     if (!existsSync(join(dirname(fileURLToPath(import.meta.url)), '..', rel))) fail(`缺欧姆龙模块 ${rel}`)

@@ -8,6 +8,9 @@
   patch   等长替换程序格子里的 5 字节记录，必须给精确旧/新记录与预期命中数。
   add-net 按本工程同构行模板新增一条网络：克隆一行插到指定行之后（默认 END 前），
           更新头部已用格子字节数与行表步号；可只在新行内换 5 字节格，可同时改批注。
+  add-rung 指令级新增一条网络：给触点与 OUT 线圈（显示地址）自动生成 5 字节记录，
+          按步数插入一行并更新行表/END/头部；支持 dry-run 与同时写批注。
+  address 校验显示地址并换算内部值（X/Y 按八进制，拒收 8/9；Y20 ↔ 16）。
   check   只读静态复核：基线 vs 改后，检查格式不变量并汇总实际差异。
 
 边界：本工具只改指定文字、等长记录或按同构模板新增行，不支持在已有行内插列/删列、
@@ -15,6 +18,7 @@
 改后能否被 WPLSoft 打开用 plc-hidden-open（隐藏窗口）实开验证；编译、运行由用户确认。
 """
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -31,6 +35,8 @@ DATA_BEGIN = b"<DataBegin>\n"
 DATA_END = b"<DataEnd>"
 ADDR_RE = re.compile(r"^([A-Za-z]+)(\d+)\$&(.*)$")
 ADDR_ARG_RE = re.compile(r"^[A-Za-z]{1,4}\d{1,5}$")
+DISPLAY_DEV_RE = re.compile(r"^([A-Za-z]+)([0-9]+)$")
+OCTAL_DEVS = {"X", "Y"}
 
 
 class DvpError(Exception):
@@ -39,6 +45,28 @@ class DvpError(Exception):
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def format_display_addr(dev, val):
+    dev = str(dev).upper()
+    return dev + (format(int(val), "o") if dev in OCTAL_DEVS else str(int(val)))
+
+
+def parse_display_addr(text):
+    """按软件显示地址解析：X/Y 为八进制（拒收 8/9），其余十进制；返回 (设备, 内部值, 规范显示)。"""
+    s = str(text or "").strip()
+    m = DISPLAY_DEV_RE.match(s)
+    if not m:
+        raise DvpError("地址写法不合法: %r（用显示地址，如 M9、Y20、D100）" % (text,))
+    dev = m.group(1).upper()
+    digits = m.group(2)
+    if dev in OCTAL_DEVS:
+        if any(ch in "89" for ch in digits):
+            raise DvpError("非法台达 %s 地址（八进制）：%s；%s 号只能 0-7（如 Y20 对应内部值 16）" % (dev, s, dev))
+        val = int(digits, 8)
+    else:
+        val = int(digits, 10)
+    return dev, val, format_display_addr(dev, val)
 
 
 def find_base(data):
@@ -200,7 +228,7 @@ def apply_comment_updates(data, updates):
         raise DvpError("updates 必须是非空对象 {地址: 批注}")
     norm = {}
     for addr, text in updates.items():
-        a = addr.strip().upper()
+        a = parse_display_addr(addr)[2]
         if not ADDR_ARG_RE.match(a):
             raise DvpError("地址格式不合法: %r" % addr)
         if not isinstance(text, str) or "\n" in text or "\r" in text:
@@ -446,6 +474,171 @@ def add_network(src, out, template_row, insert_after_row=None, replacements=None
     print("提示：步号由本工程行表相邻步号差推出；改后必须跑 check，再用 WPLSoft 实开/编译确认。")
 
 
+CONTACT_ENC = {
+    # 设备: (常开前缀, 常开类型, 常闭前缀, 常闭类型)；前缀/类型来自样本与本工程解码表
+    "M": (0x16, 0x15, 0x22, 0x05),
+    "Y": (0x16, 0x1A, 0x22, 0x0A),
+    "X": (0x16, 0x19, 0x22, 0x09),
+    "T": (0x16, 0x17, 0x24, 0x17),
+}
+COIL_ENC = {"M": (0x32, 0x05), "Y": (0x32, 0x0A)}
+
+
+def _bit_record(prefix, typ, val):
+    if not (0 <= val <= 0xFFFF):
+        raise DvpError("位设备编号超出 0..65535: %d" % val)
+    return bytes([prefix, typ, val & 0xFF, (val >> 8) & 0xFF, 0x00])
+
+
+def _parse_rung_spec(spec):
+    """接受 'LD M9; AND M81; OUT Y20' 字符串或 {contacts:[{op,addr}], coil:{op,addr}}。"""
+    items = []
+    if isinstance(spec, str):
+        text = spec.replace("\r", ";").replace("\n", ";").replace("，", ";").replace(",", ";")
+        parts = [p.strip() for p in re.split(r"[;；]", text) if p.strip()]
+        for p in parts:
+            toks = p.split()
+            if len(toks) != 2:
+                raise DvpError("逻辑项写法不对: %r（每项如 'AND M81'，多项用分号隔开）" % p)
+            items.append((toks[0].upper(), toks[1]))
+    elif isinstance(spec, dict):
+        contacts = spec.get("contacts") or []
+        coil = spec.get("coil")
+        if not isinstance(contacts, list) or not contacts:
+            raise DvpError("contacts 必须是非空数组")
+        for j, c in enumerate(contacts):
+            if isinstance(c, str):
+                toks = c.split()
+                if len(toks) != 2:
+                    raise DvpError("contacts[%d] 写法不对: %r" % (j, c))
+                items.append((toks[0].upper(), toks[1]))
+            elif isinstance(c, dict):
+                items.append((str(c.get("op") or c.get("kind") or "").upper(), str(c.get("addr") or c.get("address") or "")))
+            else:
+                raise DvpError("contacts[%d] 必须是 {op,addr} 或字符串" % j)
+        if not isinstance(coil, dict):
+            raise DvpError("coil 必须是 {op,addr}（如 {\"op\":\"OUT\",\"addr\":\"Y20\"}）")
+        items.append((str(coil.get("op") or coil.get("kind") or "").upper(), str(coil.get("addr") or coil.get("address") or "")))
+    else:
+        raise DvpError("rung 必须是字符串或 {contacts, coil}")
+    if not items:
+        raise DvpError("rung 不能为空")
+    return items
+
+
+def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False):
+    """指令级新增一条网络：触点＋OUT 线圈 → 自动生成 5 字节记录并按步数插入一行。
+
+    第一版仅支持触点 LD/LDI/AND/ANI（设备 M/X/Y/T）与线圈 OUT（M/Y），每条 1 步；
+    行头固定 LD M1000。非 dry-run 写新文件，dry-run 只打印将生成的记录与步数。
+    """
+    data = Path(src).read_bytes()
+    if not dry_run:
+        if not out:
+            raise DvpError("非 dry-run 必须给 --output")
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(out)):
+            raise DvpError("输出路径不能等于输入；本工具只写新文件")
+    items = _parse_rung_spec(rung)
+    coil_op, coil_addr = items[-1]
+    contacts = items[:-1]
+    if coil_op != "OUT":
+        raise DvpError("add-rung 第一版线圈只支持 OUT（M/Y）；SET/RST 等先用 add-network 模板动作")
+    if not contacts:
+        raise DvpError("add-rung 至少需要一个触点")
+    if contacts[0][1].upper() == "M1000" and contacts[0][0] in ("LD", "LDI"):
+        contacts = contacts[1:]
+    if not contacts:
+        raise DvpError("去掉行头 LD M1000 后没有触点")
+    recs = [LD_M1000]
+    shown = ["LD M1000"]
+    details = []
+    for i, (op, addr) in enumerate(contacts):
+        if op not in ("LD", "LDI", "AND", "ANI"):
+            raise DvpError("第%d个触点指令不支持: %r（第一版支持 LD/LDI/AND/ANI）" % (i + 1, op))
+        if i > 0 and op in ("LD", "LDI"):
+            raise DvpError("只有第一个触点可用 LD/LDI，后面串接触点请用 AND/ANI: %r" % (op,))
+        dev, val, canon = parse_display_addr(addr)
+        if dev not in CONTACT_ENC:
+            raise DvpError("第%d个触点设备不支持: %s（第一版支持 M/X/Y/T）" % (i + 1, dev))
+        no_pre, no_ty, nc_pre, nc_ty = CONTACT_ENC[dev]
+        nc = op in ("LDI", "ANI")
+        recs.append(_bit_record(nc_pre if nc else no_pre, nc_ty if nc else no_ty, val))
+        shown_op = ("LDI" if nc else "LD") if i == 0 else ("ANI" if nc else "AND")
+        shown.append("%s %s" % (shown_op, canon))
+        details.append("%s %s（%s 内部值 %d）" % (shown_op, canon, dev, val))
+    dev, val, canon = parse_display_addr(coil_addr)
+    if dev not in COIL_ENC:
+        raise DvpError("线圈设备不支持: %s（add-rung 第一版 OUT 只支持 M/Y）" % dev)
+    pre, ty = COIL_ENC[dev]
+    recs.append(_bit_record(pre, ty, val))
+    shown.append("OUT %s" % canon)
+    details.append("OUT %s（%s 内部值 %d）" % (canon, dev, val))
+    steps = len(recs)
+    L = layout(data)
+    entries = L["entries"]
+    if entries is None:
+        raise DvpError("该保存变体的行表编码未识别：不做行级增改（不能用 add-rung）")
+    spans = _row_spans(L)
+    nrows = len(spans)
+    end_idx = nrows - 1
+    if not _is_end_row(data, L, spans[end_idx]):
+        raise DvpError("最后一行不是 END 行（找不到 END 记录）：不猜插入点，拒绝新增")
+    if insert_after_row is None:
+        insert_after_row = end_idx
+    if not isinstance(insert_after_row, int) or insert_after_row < 1 or insert_after_row > end_idx:
+        raise DvpError("insert_after_row 必须是 1..%d 的整数（不能插到 END 行之后）" % end_idx)
+    insert_idx = insert_after_row
+    cells_per_col = COL // CELL
+    k = max(1, (steps + cells_per_col - 1) // cells_per_col)
+    row_raw = b"".join(recs) + b"\x00\x00\x00\x00\x00" * (k * cells_per_col - steps)
+    pcol = entries[insert_idx][0]
+    insert_step = entries[insert_idx][1]
+    new_entries = []
+    for i, (c, st) in enumerate(entries):
+        if i < insert_idx:
+            new_entries.append((c, st))
+        elif i == insert_idx:
+            new_entries.append((pcol, insert_step))
+            new_entries.append((c + k, st + steps))
+        elif i == len(entries) - 1:  # 哨兵：列号随格子平移，步号是容量标记不改
+            new_entries.append((c + k, st))
+        else:
+            new_entries.append((c + k, st + steps))
+    base = L["base"]
+    grid_bytes = L["grid_bytes"]
+    old_grid = data[base:base + grid_bytes]
+    ins_cut = pcol * COL
+    new_grid = old_grid[:ins_cut] + row_raw + old_grid[ins_cut:]
+    new_grid_bytes = len(new_grid)
+    table_bytes = struct.pack("<I", len(new_entries)) + b"".join(struct.pack("<II", c, s) for c, s in new_entries)
+    tail_off = L["table_off"] + 4 + 8 * len(entries)
+    new_data = (data[:base - 5] + struct.pack("<I", new_grid_bytes) + data[base - 1:base]
+                + new_grid + data[base + grid_bytes:L["table_off"]] + table_bytes + data[tail_off:])
+    L2 = layout(new_data)
+    if L2["entries"] != new_entries or L2["grid_bytes"] != new_grid_bytes:
+        raise DvpError("内部校验失败：重建后的行表/头部不一致，未写文件")
+    print("新增网络（指令级）：步数=%d（行头 LD M1000 + %d 触点 + 1 线圈）" % (steps, len(contacts)))
+    print("逻辑回读:", " → ".join(shown))
+    print("地址解析:", "；".join(details))
+    print("5 字节记录:", " | ".join(r.hex(" ") for r in recs))
+    if dry_run:
+        print("dry-run：未写文件（去掉 --dry-run 并给 --output 才落盘）")
+        return
+    added = changed = removed = 0
+    if updates:
+        new_data, added, changed, removed = apply_comment_updates(new_data, updates)
+    Path(out).write_bytes(new_data)
+    print("输出:", out, "长度:", len(new_data), "SHA256:", sha(new_data))
+    print("插入位置：第%d行之后（新行起始列=%d，起始步=%d，占%d列格子）" % (insert_after_row, pcol, insert_step, k))
+    print("行表：%d行 → %d行；已用格子字节数 %d → %d（%d列 → %d列）"
+          % (nrows, nrows + 1, grid_bytes, new_grid_bytes, grid_bytes // COL, new_grid_bytes // COL))
+    print("END 行起始列 %d → %d；END 起始步 %d → %d；哨兵步号不变"
+          % (entries[-2][0], entries[-2][0] + k, entries[-2][1], entries[-2][1] + steps))
+    if updates:
+        print("同时改批注：新增 %d 条，改写 %d 条，删除 %d 条" % (added, changed, removed))
+    print("提示：改后必须跑 check（步数/变更范围），再用 WPLSoft 实开/编译确认。")
+
+
 def _diff_spans(a, b, limit=12):
     n = min(len(a), len(b))
     spans = []
@@ -460,6 +653,58 @@ def _diff_spans(a, b, limit=12):
         i = j
     head_equal = a[:n] == b[:n]
     return spans, head_equal
+
+
+def _load_dvp_decoder():
+    here = Path(__file__).resolve()
+    cands = [here.parent.parent / "codesys-tools"]
+    try:
+        cands.append(here.parents[3] / "decode" / "assets" / "delta-dvp")
+    except IndexError:
+        pass
+    for c in cands:
+        if (c / "dvp_decode.py").is_file():
+            try:
+                if str(c) not in sys.path:
+                    sys.path.insert(0, str(c))
+                import dvp_decode as DD
+                return DD
+            except Exception:
+                return None
+    return None
+
+
+def _row_tokens(DD, data, L, c, n):
+    raw = data[L["base"] + c * COL:L["base"] + (c + n) * COL]
+    collect = []
+    DD.disasm(raw, 0, collect, {})
+    toks = []
+    for _sg, _li, ts in collect:
+        toks.extend(ts)
+    return toks
+
+
+def _token_weight(tok):
+    """已确认步长权重的指令返回步数；未确认返回 None（该行不做步数核对，避免误报）。"""
+    name = tok.split()[0]
+    if name in ("LD", "LDI", "AND", "ANI", "OR", "ORI", "ORB", "MPS", "MRD", "MPP", "OUT", "END", "LDP", "LDF", "ANDP", "ANDF"):
+        return 1
+    if name in ("SET", "RST"):
+        return 2
+    if name == "MOV":
+        return 3
+    if name == "TMR":
+        return 4
+    if name == "ZRST":
+        return 4
+    return None
+
+
+def _row_signature(data, L, row):
+    c, n, _st, _sl = row
+    raw = data[L["base"] + c * COL:L["base"] + (c + n) * COL]
+    filler = (b"\x52\x00\x00\x00\x00", b"\x00\x00\x00\x00\x00")
+    return tuple(raw[j:j + CELL].hex(" ") for j in range(0, len(raw), CELL) if raw[j:j + CELL] not in filler)
 
 
 def cmd_check(args):
@@ -488,6 +733,65 @@ def cmd_check(args):
         return "base=%d cols=%d grid=%d table_off=%d count=%d" % (x["base"], x["used_cols"], x["grid_bytes"], x["table_off"], x["table_count"])
     print("基线 layout:", fmt_layout(A))
     print("改后 layout:", fmt_layout(B))
+    print("步数与变更范围核对（按行记录签名）:")
+    BASIC1 = {"LD", "LDI", "AND", "ANI", "OUT"}
+    if A["entries"] is None or B["entries"] is None:
+        print("  跳过：行表编码未识别")
+    else:
+        DD = _load_dvp_decoder()
+        rowsA = list(_row_spans(A))
+        rowsB = list(_row_spans(B))
+        sigA = [_row_signature(base_data, A, r) for r in rowsA]
+        sigB = [_row_signature(mod_data, B, r) for r in rowsB]
+        sm = difflib.SequenceMatcher(None, sigA, sigB, autojunk=False)
+        bad_steps = []
+        checked = skipped = 0
+        def check_new_row(rn):
+            nonlocal checked, skipped
+            r = rowsB[rn]
+            if r[3] is None or _is_end_row(mod_data, B, r):
+                return
+            toks = _row_tokens(DD, mod_data, B, r[0], r[1]) if DD else []
+            if toks and all(t.split()[0] in BASIC1 for t in toks):
+                checked += 1
+                if len(toks) != r[3]:
+                    bad_steps.append((rn + 1, r[3], len(toks)))
+            else:
+                skipped += 1
+        moved = 0
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == "equal":
+                for k in range(i2 - i1):
+                    ra, rb = rowsA[i1 + k], rowsB[j1 + k]
+                    if ra[3] is not None and rb[3] is not None and ra[3] != rb[3]:
+                        bad_steps.append((j1 + k + 1, rb[3], ra[3]))
+                checked += i2 - i1
+                continue
+            if tag == "insert":
+                for rn in range(j1, j2):
+                    check_new_row(rn)
+                    r = rowsB[rn]
+                    print("  新增行：改后行%d（步数 %s，%d 条记录）" % (rn + 1, r[3] if r[3] is not None else "END", len(sigB[rn])))
+                moved += j2 - j1
+            elif tag == "delete":
+                for rn in range(i1, i2):
+                    print("  删除行：旧行%d（%d 条记录）" % (rn + 1, len(sigA[rn])))
+                moved += i2 - i1
+            else:
+                print("  改动行：旧行%d..%d → 改后行%d..%d" % (i1 + 1, i2, j1 + 1, j2))
+                for rn in range(j1, min(j2, j1 + 4)):
+                    check_new_row(rn)
+                    print("    改后行%d：%d 条记录" % (rn + 1, len(sigB[rn])))
+                moved += max(i2 - i1, j2 - j1)
+        if moved == 0:
+            print("  行记录无增删改（批注/步号等见上）")
+        else:
+            print("  合计变化行 %d 行；其余行按记录签名一致" % moved)
+        print("  步数核对：已核对%d行（内容未变行比对基线步长；新增/改动且全为位触点/OUT 行按指令数算），跳过%d行（含未核实步长权重的指令），不符%d行" % (checked, skipped, len(bad_steps)))
+        for rn, got, exp in bad_steps[:20]:
+            print("  行%d: 行表步数=%d，应为=%d（差 %+d）" % (rn, got, exp, got - exp))
+        if bad_steps:
+            problems.append("行步数不符 %d 行（例：行%d 表%d 应%d）" % (len(bad_steps), bad_steps[0][0], bad_steps[0][1], bad_steps[0][2]))
     # 差异定位：程序前缀按字节直接比，整体长度变化可能是文本批注或插列
     spans, eq = ([], False) if len(base_data) != len(mod_data) else _diff_spans(base_data, mod_data)
     print("总长度变化:", len(mod_data) - len(base_data), "字节")
@@ -533,6 +837,26 @@ def cmd_check(args):
         print("静态检查通过（仅结构；不等于 WPLSoft 可打开或可编译）。")
 
 
+def cmd_address(args):
+    dev, val, canon = parse_display_addr(args.address)
+    kind = "八进制（%s 号不含 8/9）" % dev if dev in OCTAL_DEVS else "十进制"
+    print("输入: %s" % args.address)
+    print("规范显示: %s；设备: %s；内部值: %d；进制: %s" % (canon, dev, val, kind))
+
+
+def cmd_add_rung(args):
+    if args.rung and args.rung_json:
+        raise DvpError("--rung 与 --rung-json 只能给一个")
+    if args.rung_json:
+        spec = json.loads(Path(args.rung_json).read_text(encoding="utf-8"))
+    elif args.rung:
+        spec = args.rung
+    else:
+        raise DvpError("必须给 --rung 'LD M9; AND M81; OUT Y20' 或 --rung-json <json>")
+    updates = json.loads(Path(args.updates_json).read_text(encoding="utf-8")) if args.updates_json else None
+    add_rung(args.file, args.output, spec, args.insert_after_row, updates, args.dry_run)
+
+
 def main():
     p = argparse.ArgumentParser(description="Delta WPLSoft .dvp 受控直改（实验性）")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -541,6 +865,8 @@ def main():
     q = sub.add_parser("comments"); q.add_argument("file"); q.add_argument("--updates-json", required=True); q.add_argument("--output", required=True); q.set_defaults(fn=lambda a: set_comments(a.file, a.output, json.loads(Path(a.updates_json).read_text(encoding="utf-8"))))
     q = sub.add_parser("patch"); q.add_argument("file"); q.add_argument("--changes-json", required=True); q.add_argument("--output", required=True); q.set_defaults(fn=lambda a: patch_records(a.file, a.output, json.loads(Path(a.changes_json).read_text(encoding="utf-8"))))
     q = sub.add_parser("add-network"); q.add_argument("file"); q.add_argument("--output", required=True); q.add_argument("--template-row", type=int, required=True); q.add_argument("--insert-after-row", type=int, default=None); q.add_argument("--replacements-json", default=None); q.add_argument("--updates-json", default=None); q.set_defaults(fn=lambda a: add_network(a.file, a.output, a.template_row, a.insert_after_row, json.loads(Path(a.replacements_json).read_text(encoding="utf-8")) if a.replacements_json else None, json.loads(Path(a.updates_json).read_text(encoding="utf-8")) if a.updates_json else None))
+    q = sub.add_parser("address"); q.add_argument("address"); q.set_defaults(fn=cmd_address)
+    q = sub.add_parser("add-rung"); q.add_argument("file"); q.add_argument("--output", default=None); q.add_argument("--rung", default=None); q.add_argument("--rung-json", default=None); q.add_argument("--insert-after-row", type=int, default=None); q.add_argument("--updates-json", default=None); q.add_argument("--dry-run", action="store_true"); q.set_defaults(fn=cmd_add_rung)
     q = sub.add_parser("check"); q.add_argument("file"); q.add_argument("--baseline", required=True); q.set_defaults(fn=cmd_check)
     a = p.parse_args()
     try:

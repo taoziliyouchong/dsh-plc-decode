@@ -29,6 +29,7 @@ import { execFileSync } from 'node:child_process'
 import z from '@deepseek-ai/schemastery'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { writeSmartPack, writeSourcePack } from './assets/decode-pack.mjs'
+import { semanticDiff } from './assets/semantic-diff.mjs'
 import { analyzeSmartNativeRw } from './assets/smart-native-lad.mjs'
 import { registerHmi } from './hmi.js'
 import { apply as applyLadder, maybeLadderHint } from './ladder.js'
@@ -3088,7 +3089,7 @@ export function compareDecodedDirs(oldDir, newDir, opts = {}) {
 }
 
 /** diff 工具核心动作：归一化两个输入并产报告。 */
-async function runDiff(ctx, oldP, newP, signal, base, exec) {
+async function runDiff(ctx, oldP, newP, signal, base, exec, full = false) {
   const ro = resolveInput(oldP)
   const rn = resolveInput(newP)
   if (ro.kind === 'invalid') throw new Error(`old 无效：${ro.reason}`)
@@ -3098,11 +3099,26 @@ async function runDiff(ctx, oldP, newP, signal, base, exec) {
   const notes = []
   if (ro.kind === 'project') notes.push(`旧工程已解码到：${decodedOld}`)
   if (rn.kind === 'project') notes.push(`新工程已解码到：${decodedNew}`)
-  const report = compareDecodedDirs(decodedOld, decodedNew, {
+  const labels = {
     labelOld: ro.kind === 'project' ? `${ro.path}（本次解码）` : ro.path,
     labelNew: rn.kind === 'project' ? `${rn.path}（本次解码）` : rn.path,
-  })
+  }
+  const report = full ? compareDecodedDirs(decodedOld, decodedNew, labels) : semanticDiff(decodedOld, decodedNew, labels)
   return { notes, report }
+}
+
+/** 只读分析入口：.project 先解码到归档，已解码目录直接用。 */
+async function resolveAnalyzeDir(ctx, fileArg, exec) {
+  const raw = String(fileArg ?? '').trim()
+  if (!raw) throw new Error('需要工程文件（.project）或已解码目录（含 pous\\）')
+  const abs = resolve(raw)
+  if (isProjectFile(abs)) {
+    const r = await decodeCodesysProject(ctx, abs, exec && exec.signal, exec, undefined, sessionBase(exec && exec.agent))
+    return r.outd
+  }
+  if (isDecodedDir(abs)) return abs
+  if (!existsSync(abs)) throw new Error(`路径不存在: ${raw}`)
+  throw new Error(`需要 .project 或已解码目录（含 pous\\）: ${raw}`)
 }
 
 // ───────────────────────── 应用注册 ─────────────────────────
@@ -3198,7 +3214,7 @@ export function apply(ctx, config = {}) {
   applyLadder(ctx, cfg)
 
   // 右侧栏程序速览（view/）：把解码产物读成块与网络，供界面按块翻程序。只读。
-  applyView(ctx, cfg)
+  applyView(ctx, cfg, { resolvePython })
 
   // ── 工具一：统一入口（多格式自动识别分发）──
   ctx.tools.register({
@@ -3362,7 +3378,7 @@ export function apply(ctx, config = {}) {
   // ── 工具五：新旧工程对比（.project / 已解码目录）──
   ctx.tools.register({
     name: 'codesys-diff-project',
-    description: '对比新旧两个 CoDeSys/LeadSysStudio 工程（各自可为 .project 或已解码目录），输出逻辑变化报告：POU 清单/真实逻辑变化差异区段/空白差异/字符串表/对象表对比，自动区分真实逻辑变化与保存噪音（字符串表重建、空白、解码索引漂移）。',
+    description: '对比新旧两个 CoDeSys/LeadSysStudio 工程（各自可为 .project 或已解码目录）。默认输出语义化摘要：按声明名对齐（新增/删除/地址/类型/初值/注释变化）、逻辑语句增删（去空白/注释后）、纯顺序变化与噪音计数，一屏读完；full=true 时输出原行级完整报告。',
     parameters: {
       type: 'object',
       properties: {
@@ -3373,6 +3389,10 @@ export function apply(ctx, config = {}) {
         new: {
           type: 'string',
           description: '新工程：.project 文件路径，或已解码目录路径。',
+        },
+        full: {
+          type: 'boolean',
+          description: '可选：true 输出原行级完整对比报告（默认只给语义摘要）',
         },
       },
       required: ['old', 'new'],
@@ -3394,8 +3414,72 @@ export function apply(ctx, config = {}) {
       const oldP = String(args.old ?? '').trim()
       const newP = String(args.new ?? '').trim()
       if (!oldP || !newP) throw new Error('参数 old / new 不能为空')
-      const { notes, report } = await runDiff(ctx, oldP, newP, exec.signal, sessionBase(exec?.agent), exec)
+      const { notes, report } = await runDiff(ctx, oldP, newP, exec.signal, sessionBase(exec?.agent), exec, args.full === true)
       return { ok: true, text: notes.length ? `${notes.join('\n')}\n\n${report}` : report }
+    },
+  })
+
+  // ── 工具：CoDeSys ST 第一版分析（输出追溯 / 任务顺序读写审计，只读）──
+  ctx.tools.register({
+    name: 'plc-trace',
+    description: 'CoDeSys/LeadSysStudio 输出点条件追溯（ST 第一版，只读）：给工程（.project 或已解码目录）和目标符号/地址，反查写入点与 IF/ELSIF/ELSE 条件树、引用符号（递归展开）、HMI/外部参数（AT 地址）、状态/时序依赖实例与未解析项；支持 format=json。静态分析边界：库函数内部、间接寻址、复杂语法不展开，结果标明未解析。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '工程文件 .project 或已解码目录（含 pous\\ 与 语义索引.json）' },
+        target: { type: 'string', description: '目标符号名（如 DO_吸盒1）或地址（如 %MX1.1）；也支持位/成员写法（如 DO_扩展输出1.6）' },
+        depth: { type: 'integer', minimum: 0, maximum: 8, description: '可选：引用符号递归展开深度，默认 3' },
+        includeHmi: { type: 'boolean', description: '可选：是否把 HMI/外部 AT 地址参数单列，默认 true' },
+        format: { type: 'string', enum: ['text', 'json'], description: '可选：输出格式，默认 text' },
+      },
+      required: ['file', 'target'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' }, text: { type: 'string' } }, required: ['ok', 'text'], additionalProperties: false },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      try {
+        const dir = await resolveAnalyzeDir(ctx, args.file, exec)
+        const argv = ['trace', dir, '--target', String(args.target ?? '').trim(), '--format', args.format === 'json' ? 'json' : 'text']
+        if (Number.isInteger(args.depth)) argv.push('--depth', String(args.depth))
+        if (args.includeHmi === false) argv.push('--no-hmi')
+        if (!String(args.target ?? '').trim()) throw new Error('target 不能为空：给符号名或地址')
+        const r = await runPy(ctx, 'codesys_analyze.py', argv, dirname(dir), exec && exec.signal, exec)
+        return { ok: r.ok, text: r.text }
+      } catch (error) {
+        return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
+      }
+    },
+  })
+  ctx.tools.register({
+    name: 'plc-scan-check',
+    description: 'CoDeSys/LeadSysStudio 任务顺序与读写审计（ST 第一版，只读）：按 Task Configuration 挂载程序与调用关系近似执行顺序，检查同周期多写、读先于写、跨任务共享、边沿/状态变量多处改写、外部写与程序写同地址，以及只写不读/只读不写与 HMI 外部参数单列；支持 format=json。执行顺序为静态推算，不替代编译/实开；库内部、指针、间接寻址不展开。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '工程文件 .project 或已解码目录（含 pous\\ 与 语义索引.json）' },
+        task: { type: 'string', description: '可选：只看涉及该任务（或对象）的发现' },
+        format: { type: 'string', enum: ['text', 'json'], description: '可选：输出格式，默认 text' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' }, text: { type: 'string' } }, required: ['ok', 'text'], additionalProperties: false },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      try {
+        const dir = await resolveAnalyzeDir(ctx, args.file, exec)
+        const argv = ['scan-check', dir, '--format', args.format === 'json' ? 'json' : 'text']
+        if (args.task) argv.push('--task', String(args.task).trim())
+        const r = await runPy(ctx, 'codesys_analyze.py', argv, dirname(dir), exec && exec.signal, exec)
+        return { ok: r.ok, text: r.text }
+      } catch (error) {
+        return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
+      }
     },
   })
 
@@ -3751,7 +3835,7 @@ export function apply(ctx, config = {}) {
         ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
         : undefined
       const spec = ctx.shell.resolve({
-        command: `& node ${psq(script)} ${psq(abs)} ${from} ${to}${args.raw ? ' --raw' : ''}`,
+        command: `& ${psq(process.execPath)} ${psq(script)} ${psq(abs)} ${from} ${to}${args.raw ? ' --raw' : ''}`,
         workdir: dirname(abs),
         timeoutMs: TIMEOUT_MS,
         ...policy ? { sandboxPolicy: policy } : {},
@@ -3804,7 +3888,7 @@ export function apply(ctx, config = {}) {
         ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
         : undefined
       const spec = ctx.shell.resolve({
-        command: `& node ${psq(script)} ${psq(abs)}${block ? ' ' + psq(block) : ''}${net ? ' --net=' + psq(net) : ''}`,
+        command: `& ${psq(process.execPath)} ${psq(script)} ${psq(abs)}${block ? ' ' + psq(block) : ''}${net ? ' --net=' + psq(net) : ''}`,
         workdir: dirname(abs),
         timeoutMs: TIMEOUT_MS,
         ...policy ? { sandboxPolicy: policy } : {},
@@ -3857,7 +3941,7 @@ export function apply(ctx, config = {}) {
         ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
         : undefined
       const spec = ctx.shell.resolve({
-        command: `& node ${psq(script)} ${psq(abs)} ${psq(absAwl)}`,
+        command: `& ${psq(process.execPath)} ${psq(script)} ${psq(abs)} ${psq(absAwl)}`,
         workdir: dirname(abs),
         timeoutMs: TIMEOUT_MS,
         ...policy ? { sandboxPolicy: policy } : {},
@@ -4614,9 +4698,15 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
   // ── 台达 WPLSoft .dvp：受控直改（只写新文件；静态检查不代替软件实开编译）──
   const runDvpEdit = async (args, exec) => {
     const sig = exec && exec.signal ? exec.signal : undefined
+    const action = args.action
+    if (action === 'address') {
+      if (!args.address || !String(args.address).trim()) throw new Error('address 需要 address 参数：显示地址，如 Y20、M9')
+      const r = await runPy(ctx, 'dvp_edit.py', ['address', String(args.address).trim()], process.cwd(), sig, exec, DVP_TOOLS_DIR)
+      return { ok: r.ok, text: r.text }
+    }
+    if (!args.file) throw new Error(`${action} 需要 file：目标 .dvp 路径`)
     const abs = resolve(args.file)
     if (!existsSync(abs) || !/\.dvp$/i.test(abs)) throw new Error(`不是可读的 .dvp 文件: ${args.file}`)
-    const action = args.action
     if (action === 'list') {
       const r = await runPy(ctx, 'dvp_edit.py', ['info', abs], dirname(abs), sig, exec, DVP_TOOLS_DIR)
       return { ok: r.ok, text: r.text + (r.ok ? '\n只读结构信息；WPLSoft 能否打开/编译不由本工具判定。' : '') }
@@ -4666,7 +4756,42 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
       }
     }
-    if (action !== 'set-comment' && action !== 'patch-records') throw new Error('action 只能是 list／rows／set-comment／patch-records／add-network／check')
+    if (action === 'add-rung') {
+      if (args.rung === undefined || args.rung === null || String(args.rung).trim() === '') {
+        throw new Error('add-rung 需要 rung：指令序列，如 "LD M1000; AND M9; AND M81; AND M101; OUT Y20"（第一版支持 M/X/Y/T 触点与 OUT M/Y 线圈）')
+      }
+      if (typeof args.rung !== 'string') throw new Error('rung 必须是字符串，如 "LD M1000; AND M9; OUT Y20"')
+      const dryRun = args.dryRun === true
+      let out = ''
+      if (!dryRun) {
+        if (!args.output) throw new Error('add-rung 非 dry-run 需要 output：新文件路径，原件保留不动')
+        out = resolve(args.output)
+        if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
+      }
+      if (args.insertAfterRow !== undefined && (!Number.isInteger(args.insertAfterRow) || args.insertAfterRow < 1)) {
+        throw new Error('insertAfterRow 必须是 1 起行号（插在该行之后；默认插在 END 行之前）')
+      }
+      const tmp = midTempDir(exec, 'dsh-dvp-rung-')
+      try {
+        const argv = ['add-rung', abs, '--rung', String(args.rung)]
+        if (dryRun) argv.push('--dry-run')
+        else argv.push('--output', out)
+        if (args.insertAfterRow !== undefined) argv.push('--insert-after-row', String(args.insertAfterRow))
+        if (args.updates !== undefined) {
+          if (!args.updates || typeof args.updates !== 'object' || Array.isArray(args.updates) || Object.keys(args.updates).length === 0) {
+            throw new Error('updates 必须是非空对象 {地址: 批注}')
+          }
+          const f = join(tmp, 'comments.json')
+          writeFileSync(f, JSON.stringify(args.updates), 'utf8')
+          argv.push('--updates-json', f)
+        }
+        const r = await runPy(ctx, 'dvp_edit.py', argv, dirname(abs), sig, exec, DVP_TOOLS_DIR)
+        return { ok: r.ok, text: r.text + (r.ok && !dryRun ? '\n改后请跑 action=check（baseline=原件）并用 plc-hidden-open 实开；编译/运行以 WPLSoft 为准。' : '') }
+      } finally {
+        try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
+      }
+    }
+    if (action !== 'set-comment' && action !== 'patch-records') throw new Error('action 只能是 list／rows／set-comment／patch-records／add-network／add-rung／address／check')
     if (!args.output) throw new Error(`${action} 需要 output：新文件路径，原件保留不动`)
     const out = resolve(args.output)
     if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
@@ -4693,14 +4818,15 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
 
   ctx.tools.register({
     name: 'dvp-edit',
-    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；rows 列出各行起始列、列数与起始步号（1 起）；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；add-network 按同构行模板新增一条网络：克隆 templateRow 行插到 insertAfterRow 之后（默认 END 前），同步更新行表步号与头部已用格子字节数，可只在新增行内换格、可同时写批注；check 对照基线做静态结构检查与差异汇总。不支持在已有行内插列/删列、移动或删除行、改头部其它字段。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
+    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；rows 列出各行起始列、列数与起始步号（1 起）；address 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y20↔16）；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；add-network 按同构行模板新增一条网络：克隆 templateRow 行插到 insertAfterRow 之后（默认 END 前），同步更新行表步号与头部已用格子字节数，可只在新增行内换格、可同时写批注；add-rung 指令级新增一条网络：触点（LD/LDI/AND/ANI，M/X/Y/T）＋OUT 线圈（M/Y）直接给显示地址，自动生成 5 字节记录并按步数插入，支持 dryRun 与批注；check 对照基线做静态结构检查、逐行步数与变更范围核对。不支持在已有行内插列/删列、移动或删除行、改头部其它字段。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'rows', 'set-comment', 'patch-records', 'add-network', 'check'], description: '操作类型' },
-        file: { type: 'string', description: '目标 .dvp 路径（write 动作时为原件/只读输入）' },
-        output: { type: 'string', description: 'set-comment／patch-records／add-network 必填：输出的新 .dvp，必须不等于 file' },
-        updates: { type: 'object', additionalProperties: { type: 'string' }, description: 'set-comment／add-network：{地址: 批注文本}，如 {"D100":"延时设定"}；文本单行且 GBK 可编码，空串删除已有地址批注' },
+        action: { type: 'string', enum: ['list', 'rows', 'address', 'set-comment', 'patch-records', 'add-network', 'add-rung', 'check'], description: '操作类型' },
+        file: { type: 'string', description: '目标 .dvp 路径（address 动作可不填；其余动作必填）' },
+        address: { type: 'string', description: 'address：显示地址，如 Y20、M9、D100；X/Y 按八进制校验' },
+        output: { type: 'string', description: 'set-comment／patch-records／add-network 必填；add-rung 非 dryRun 必填：输出的新 .dvp，必须不等于 file' },
+        updates: { type: 'object', additionalProperties: { type: 'string' }, description: 'set-comment／add-network／add-rung：{地址: 批注文本}，如 {"D100":"延时设定"}；文本单行且 GBK 可编码，空串删除已有地址批注' },
         changes: {
           type: 'array',
           description: 'patch-records：等长 5 字节记录替换列表；from/to 为10位hex，expect 为调用方核对后的精确命中数',
@@ -4712,6 +4838,8 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
           },
         },
         baseline: { type: 'string', description: 'check 必填：改动前基线 .dvp 路径（只读）' },
+        rung: { type: 'string', description: 'add-rung：指令序列，如 "LD M1000; AND M9; AND M81; AND M101; OUT Y20"；第一版支持 LD/LDI/AND/ANI 触点（M/X/Y/T）与 OUT 线圈（M/Y）' },
+        dryRun: { type: 'boolean', description: 'add-rung 可选：true 只打印将生成的记录/步数/回读，不写文件' },
         templateRow: { type: 'integer', minimum: 1, description: 'add-network 必填：模板行号（1 起，先用 action=rows 查看本工程各行）；该行必须是非 END 行，新增行逐字节复制它' },
         insertAfterRow: { type: 'integer', minimum: 1, description: 'add-network 可选：插在第几行之后（1 起）；缺省插在 END 行之前（即最后业务行之后）' },
         replacements: {
@@ -4725,7 +4853,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
           },
         },
       },
-      required: ['action', 'file'],
+        required: ['action'],
       additionalProperties: false,
     },
     output: {
@@ -4775,7 +4903,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         const script = join(ASSETS_DIR, 'smart-native-lad.mjs')
         if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
         const spec = ctx.shell.resolve({
-          command: `& node ${psq(script)} ${psq(abs)}${block ? ' ' + psq(block) : ''}${net ? ' --net=' + psq(net) : ''}`,
+          command: `& ${psq(process.execPath)} ${psq(script)} ${psq(abs)}${block ? ' ' + psq(block) : ''}${net ? ' --net=' + psq(net) : ''}`,
           workdir: dirname(abs),
           timeoutMs: TIMEOUT_MS,
         })
@@ -4805,7 +4933,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         const script = join(ASSETS_DIR, 'smart-opcal.mjs')
         if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
         const spec = ctx.shell.resolve({
-          command: `& node ${psq(script)} ${psq(abs)} ${psq(absAwl)}`,
+          command: `& ${psq(process.execPath)} ${psq(script)} ${psq(abs)} ${psq(absAwl)}`,
           workdir: dirname(abs),
           timeoutMs: TIMEOUT_MS,
         })
@@ -5020,13 +5148,16 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
 
   ctx.commands.register({
     name: 'codesys-diff',
-    description: '对比新旧两个 CoDeSys 工程（.project 或已解码目录），输出逻辑变化报告',
-    input: { hint: '<旧工程 .project 或解码目录> <新工程 .project 或解码目录>' },
+    description: '对比新旧两个 CoDeSys 工程（.project 或已解码目录）：默认语义化摘要；加 --full 输出原行级完整报告',
+    input: { hint: '<旧工程 .project 或解码目录> <新工程 .project 或解码目录> [--full]' },
     handler: async ({ rawInput, signal, agent }) => {
-      const [oldP, newP] = splitArgs(rawInput)
+      const parts = splitArgs(rawInput)
+      const full = parts.includes('--full')
+      const rest = parts.filter((x) => x !== '--full')
+      const [oldP, newP] = rest
       try {
-        if (!oldP || !newP) throw new Error('用法: /codesys-diff <旧工程或目录> <新工程或目录>（带空格路径请加引号）')
-      const { notes, report } = await runDiff(ctx, oldP, newP, signal, sessionBase(agent), { agent, signal })
+        if (!oldP || !newP) throw new Error('用法: /codesys-diff <旧工程或目录> <新工程或目录> [--full]（带空格路径请加引号）')
+        const { notes, report } = await runDiff(ctx, oldP, newP, signal, sessionBase(agent), { agent, signal }, full)
         return { kind: 'success', text: notes.length ? `${notes.join('\n')}\n\n${report}` : report }
       } catch (error) {
         return { kind: 'error', text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }

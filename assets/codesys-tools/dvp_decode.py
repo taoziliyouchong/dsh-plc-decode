@@ -113,6 +113,8 @@ COMPACT_NAMES[(0x24, 0x19)] = "AND"
 # 0x17 页 = T（定时器触点）；LD/AND/ANI 由行内位置定（_at_row_start）。
 COMPACT_NAMES[(0x16, 0x17)] = "AND"
 COMPACT_NAMES[(0x24, 0x17)] = "ANI"
+# 0x14 + 0x17：T 页常开触点（与 0x16+0x17 同族；样本行 18/30 的 T200/T220~T224 验证）。
+COMPACT_NAMES[(0x14, 0x17)] = "AND"
 # 0x1A = Y 页（脉冲触点页），与 0x0A 同族。
 COMPACT_NAMES[(0x16, 0x1A)] = "AND"
 # 0x29 = 取反触点族（位取反后串入）。
@@ -313,6 +315,10 @@ def disasm(seg, segno=0, collect=None, calib=None):
         while i + 5 <= len(chunk):
             rec = chunk[i:i+5]
             b = rec[0]
+            if not toks and rec in (b'\x0a\x01\x00\x00\x00', b'\xa8\x57\x00\x00\x00'):
+                # 段首结构记录（首个 LD M1000 之前），不是指令、也不是未识别。
+                i += 5
+                continue
             if b in (0x52, 0x00):
                 # 全零记录也可能是记录间隔或填充，不能一概当 ANB；区分判据未定，先跳过。
                 i += 1

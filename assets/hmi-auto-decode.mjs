@@ -91,19 +91,19 @@ let note = ''
 try {
   if (det.kind === 'hmismart') {
     try {
-      log = run('node', [script('hmismart-db.mjs'), det.target, outDir], 'hmismart 数据库直读')
+      log = run(process.execPath, [script('hmismart-db.mjs'), det.target, outDir], 'hmismart 数据库直读')
     } catch (e) {
       note = '数据库直读不可用，退回二进制扫描（只出无归属文本）：' + String(e.message).split('\n')[0]
-      log = run('node', [script('hmismart-decode.mjs'), det.target, outDir], 'hmismart 二进制扫描')
+      log = run(process.execPath, [script('hmismart-decode.mjs'), det.target, outDir], 'hmismart 二进制扫描')
     }
   } else if (det.kind === 'fstudio') {
     log = run(PY, ['-B', script('fstudio-tables.py'), det.target, outDir], 'FStudio 解码')
   } else if (det.kind === 'nb') {
-    log = run('node', [script('nb-decode.mjs'), det.target, outDir], 'NB-Designer 解码')
+    log = run(process.execPath, [script('nb-decode.mjs'), det.target, outDir], 'NB-Designer 解码')
   } else if (det.kind === 'mcgs') {
-    log = run('node', [script('mcgs-decode.mjs'), det.target, outDir], 'MCGS 解码')
+    log = run(process.execPath, [script('mcgs-decode.mjs'), det.target, outDir], 'MCGS 解码')
   } else if (det.kind === 'ebpro') {
-    log = run('node', [script('ebpro-decode.mjs'), det.target, outDir], 'EBpro 解码')
+    log = run(process.execPath, [script('ebpro-decode.mjs'), det.target, outDir], 'EBpro 解码')
   }
 } catch (e) {
   console.error('解码失败：' + (e instanceof Error ? e.message : String(e)))

@@ -9,7 +9,7 @@
 **三个解码程序现在都能部分改**——都只写新文件，原件保留：
 
 - **CoDeSys / LeadSysStudio `.project`（程序与变量）**：按格式直接改文本行、删声明、调记录、同步任务调用项、三处同步清持久变量；给已有 PROGRAM 新增动作对象（Action）；批量解析、比较、排序 PLC 地址。随包给规范 `codesys-edit-workflow` 与参考实现（`quick_edit.py`、`st_edit.py`、`add_action.py`、`persistent_clean.py`、`addr_compare.py`），改后静态体检，也能用本机 LeadSys Studio 实开验证工程并登记可打开标记。
-- **台达 WPLSoft `.dvp`（设备批注、等长记录与模板新增网络）**：工具 `dvp-edit` 改 GBK 设备批注（变量名、注释），按精确命中数等长替换程序格子里的 5 字节记录（同型寄存器、位、常数换址），或按本工程同构行模板新增一条网络（同步更新行表步号与头部已用格子字节数，可只在新行内换格并同时写批注）；改后静态复核差异。
+- **台达 WPLSoft `.dvp`（设备批注、等长记录、模板或指令级新增网络）**：工具 `dvp-edit` 改 GBK 设备批注（变量名、注释），按精确命中数等长替换程序格子里的 5 字节记录（同型寄存器、位、常数换址），按本工程同构行模板新增一条网络，或用 `add-rung` 给触点＋OUT 线圈显示地址自动生成 5 字节记录并按步数插入；`address` 按软件显示格式校验 X/Y 八进制地址；改后 `check` 核对结构、逐行步数与变更范围。
 - **西门子 S7-200 SMART `.smart`（变量标签、批注、LAD 程序段）**：工具 `smart-edit` 四类受控动作——写段落批注、给未命名 VW 新增变量标签、改已有 LAD 网络（插入串联常闭触点、改整数常量实参）、在 POU 末尾新增程序段（克隆已有网络，或按原生模板合成单行「串联触点 ＋ SET/RESET 线圈」rung）；写后自动解压回读、重解析并核对未改区域。
 
 另外，台达 DIAScreen `.dpa` 的已有控件变量地址可用 `dpa-edit` 改到新文件并做地址体检；触摸屏控件“按文字自动调整大小”可用 `hmi-autoresize` 关闭；触摸屏文本也能改：`fstudio-edit`／`wincc-edit`／`ebpro-edit` 分别处理 FStudio 元件文字与文本库表、WinCC 项目文本导出表与 EBpro `.lbl` 文字标签库（见「改程序（修改侧）」）。同一插件行也承接触摸屏（HMI）工程解码：画面、控件、变量与地址，威纶通 EasyBuilder Pro 读编译产物解出画面、文字对象、报警事件与文字库，台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
@@ -81,7 +81,9 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `smart-free-space` | 地址占用与空闲段：加功能前选新地址（有符号名的、预留坑都不动） |
 | `smart-conflict` | 地址冲突体检：重叠冲突（真冲突 / 疑似 / 仅登记）+ 连续空间被切碎 |
 | `smart-diff-project` | SMART 新旧工程对比：块清单、主程序调用链、I-O 引用、符号表差异 |
-| `codesys-diff-project` | CoDeSys 新旧工程对比：POU 清单、真实逻辑变化区段、空白差异、字符串表、对象表 |
+| `codesys-diff-project` | CoDeSys 新旧工程对比：默认语义化摘要（声明按名称对齐的新增／删除／地址／类型／初值／注释变化、逻辑语句增删、纯顺序变化与噪音计数）；`full=true` 仍输出原行级完整报告 |
+| `plc-trace` | CoDeSys ST 第一版输出点条件追溯（只读）：给符号或地址，列出写入点与 IF/ELSIF/ELSE 条件树、递归引用符号、HMI 外部参数、DBON/TON/边沿等状态时序实例与未解析项；支持 `format=json`，库内部／间接寻址不展开 |
+| `plc-scan-check` | CoDeSys ST 第一版任务顺序与读写审计（只读）：按任务挂载与调用关系近似执行顺序，报同周期多写、读先于写、跨任务共享、边沿／状态变量多处改写、外部写与程序写同址、只写不读／只读不写，并单列 HMI 外部参数；支持 `format=json`，不替代编译与实开 |
 | `hmi-decode` | 触摸屏统一入口：按文件识别 `.hmismart` / `.fsprj` / `.nbp` / `.mcp` / `.emtp` / `.exob` / `.dpa` 并解码（`.hmismart` 走数据库直读） |
 | `hmi-diff-project` | 新旧 `.hmismart` 对比：起始画面、画面表、画面名、配套文件 |
 | `ebpro-decode` | 威纶通 EasyBuilder Pro：从编译产物 `.exob` 解画面 / 文字对象 / 报警事件 / 文字库 |
@@ -105,7 +107,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `hmi-hidden-open` | 触摸屏工程软件实开验证（隐藏窗口）：把工程或工程目录复制到临时目录，在独立 Win32 隐藏桌面启动对应组态软件打开临时副本——WinCC flexible SMART（.hmismart）、FStudio（.fsprj）、EasyBuilder Pro（.emtp）、NB-Designer（.nbp）、McgsPro/LSTP（.mcp/.mcgs）、DIAScreen（.dpa），窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；返回是否打开通过、主窗口标题、错误窗口与截图路径。只读临时副本，不改原件；找不到软件或需要管理员权限（UAC）时如实报未通过，不冒充通过 |
 | `dpa-edit` | 台达 DIAScreen `.dpa` 控件变量地址直改（纯二进制，不启动软件）：`list` 只读列画面／元件／现有地址字段，`set` 只改指定元件已有的读写地址字段并写到新文件（不能等于原件），`check` 对照原件复核容器、长度、gzip 与变动范围 |
 | `hmi-autoresize` | 关闭触摸屏工程控件的“按文字/字体自动调整大小”设置（同名异名一起关）：台达 `.dpa` 把每个元件 `AutoResizeByText` 置 0；西门子 `.hmismart` 把屏幕项 `FitToLargest` 置 false（TextField／DateTimeField 缺项补写，因默认开）、`AutoSizing=AdaptBorder` 改 `None`。`scan` 只读统计，`apply` 先备份原件到 `backupDir` 再原地关闭并逐文件回读复核；威纶通 `.emtp` 加密改不了、FStudio/NB/MCGS 无该逐控件设置，会如实说明 |
-| `dvp-edit` | 台达 WPLSoft `.dvp` 受控直改（实验性，不启动软件，输出新文件、原件保留）：`list` 只读定位头部已用格子字节数／列数／行表／Device Comment，`rows` 列出各行起始列／列数／起始步号（1 起），`set-comment` 只改 GBK 明文设备批注，`patch-records` 按精确命中数等长换格，`add-network` 按同构行模板新增一条网络（更新行表步号与头部已用格子字节数，可在新行内换格、同时写批注），`check` 对照基线做静态结构检查与差异汇总；能否打开／编译要人用 WPLSoft 实开确认 |
+| `dvp-edit` | 台达 WPLSoft `.dvp` 受控直改（实验性，不启动软件，输出新文件、原件保留）：`list` 只读定位头部已用格子字节数／列数／行表／Device Comment，`rows` 列出各行起始列／列数／起始步号（1 起），`address` 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y20↔16），`set-comment` 只改 GBK 明文设备批注，`patch-records` 按精确命中数等长换格，`add-network` 按同构行模板新增一条网络（更新行表步号与头部已用格子字节数，可在新行内换格、同时写批注），`add-rung` 用触点（LD/LDI/AND/ANI，M/X/Y/T）＋OUT 线圈（M/Y）显示地址自动生成 5 字节记录并按步数插入（支持 `dryRun` 与批注），`check` 对照基线核对结构、逐行步数与变更范围；能否打开／编译要人用 WPLSoft 实开确认 |
 
 **软件交互默认**：AI 与程序交互一律走隐藏且不主动影响用户操作（独立隐藏桌面／无界面），不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），除非用户特别申明；实开验证入口为 `plc-hidden-open`（PLC）与 `hmi-hidden-open`（触摸屏）。
 
@@ -120,8 +122,8 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `/smart-read <.smart/.smartlib> [输出目录]` | SMART 工程 / 库解码 |
 | `/codesys-check <工程>` | 解码 `.project` 后做等价编译静态校验（结构体 / 调用 / 地址唯一 / 未声明符号） |
 | `/codesys-verify <改后工程> [原件]` | 静态体检：记录容器结构、对象成对、任务调用项、持久变量三处、空 VAR 段、新增对象写法；给原件时再比对变量集合与新增对象是否由软件自己写出（`.dvp` 暂不支持） |
-| `/dvp-edit-check <改后.dvp> <基线.dvp>` | 台达 `.dvp` 改后静态复核：对照基线检查头部已用格子字节数、行表不变量、Device Comment 文本并汇总差异；不代替 WPLSoft 实开编译 |
-| `/codesys-diff <旧> <新>` | CoDeSys 新旧对比 |
+| `/dvp-edit-check <改后.dvp> <基线.dvp>` | 台达 `.dvp` 改后静态复核：对照基线检查头部已用格子字节数、行表不变量、逐行步数（新增/改动行与未变行比对）、变更范围与 Device Comment 文本；不代替 WPLSoft 实开编译 |
+| `/codesys-diff <旧> <新> [--full]` | CoDeSys 新旧对比：默认语义化摘要，加 `--full` 输出原行级完整报告 |
 | `/smart-diff <旧> <新>` | SMART 新旧对比 |
 | `/smart-free-space <.smart>` | 地址占用与空闲段 |
 | `/smart-conflict <.smart>` | 地址冲突体检 |
@@ -146,7 +148,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `delta-dvp-workflow` | `.dvp` 的解读流程、指令编码速查、语义导航与上下文查询、已知边界 |
 | `codesys-edit-workflow` | 直接改 `.project` 的方法：容器与记录容器格式、两条「先能还原才改」的判据、现成解析/重建实现、加动作对象与地址比较工具、改后体检与已知边界；含无头只读诊断、人在可见界面保存的边界 |
 | `dpa-edit-workflow` | 台达 DIAScreen `.dpa` 直接改二进制控件变量地址的规则：容器与正文结构、可改字段边界、长度与 gzip 重编码、改后结构与改动范围检查 |
-| `delta-dvp-edit-workflow` | 台达 WPLSoft `.dvp` 直接改文件的规则：格子图列与 5 字节格、头部已用格子字节数、行表列号与步号、GBK 设备批注、受控的等长换址／批注／模板新增网络改法、改后静态复核与人工实开编译的边界 |
+| `delta-dvp-edit-workflow` | 台达 WPLSoft `.dvp` 直接改文件的规则：格子图列与 5 字节格、头部已用格子字节数、行表列号与步号、GBK 设备批注、受控的等长换址／批注／模板或指令级新增网络、X-Y 八进制地址换算、改后步数与变更范围复核、人工实开编译的边界 |
 | `smart-edit-workflow` | 西门子 `.smart` 直接改文件的规则：四类受控动作（段落批注、VW 变量标签、LAD 网络定点修改、克隆或按模板新增程序段）、参数、拒写条件、写后复核与边界 |
 | `hmi-decode-workflow` | 触摸屏各格式的读取流程（`.hmismart` 数据库直读、`.dpa` 等） |
 | `ladder-workflow` | 文字梯形图的排版规范与自动成图 |
@@ -226,8 +228,10 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 | 解码程序 | 现在能部分改什么 | 入口 | 改完怎么验 |
 |---|---|---|---|
 | CoDeSys / LeadSysStudio `.project` | 文本行、声明、记录、任务调用项、持久变量；新增 Action 对象；地址批量比较排序 | 技能 `codesys-edit-workflow` ＋ `assets/codesys-tools/` 参考实现 | `/codesys-verify` 静态体检、`codesys-edit-check` 容器体检、`codesys-libs`、`codesys-open-check` 实开验证并登记可打开标记 |
-| 台达 WPLSoft `.dvp` | 设备批注（变量名、注释）；5 字节程序格的等长换址（同型寄存器、位、常数）；按同构行模板新增一条网络 | 工具 `dvp-edit` ＋技能 `delta-dvp-edit-workflow` | `check` / `/dvp-edit-check` 静态复核，软件实开验证用 `plc-hidden-open`（隐藏窗口），编译由人确认 |
+| 台达 WPLSoft `.dvp` | 设备批注（变量名、注释）；5 字节程序格的等长换址（同型寄存器、位、常数）；按同构行模板新增一条网络；指令级触点＋OUT 线圈新增（`add-rung`，M/X/Y/T 触点与 M/Y 线圈） | 工具 `dvp-edit` ＋技能 `delta-dvp-edit-workflow` | `check` / `/dvp-edit-check` 核对结构、逐行步数与变更范围，软件实开验证用 `plc-hidden-open`（隐藏窗口），编译由人确认 |
 | 西门子 S7-200 SMART `.smart` | 段落批注；单个 VW 变量标签；LAD 网络串联常闭触点与整数常量实参；克隆网络或用原生模板合成单行 rung 新增程序段 | 工具 `smart-edit` ＋技能 `smart-edit-workflow` | 写后自动解压回读、重解析、核对未改区；软件实开验证用 `plc-hidden-open`（隐藏窗口），编译由人确认 |
+
+分析工具第一版边界：`plc-trace`／`plc-scan-check` 只覆盖 CoDeSys ST（西门子 SMART／台达 DVP 后续再扩）；库函数内部、指针、间接寻址与复杂表达式不展开，结果单列“未解析项”；`plc-scan-check` 的执行顺序由 Task Configuration 与调用关系静态推算，不等于硬件实际时序。台达 `.dvp` 的 WPLSoft 编译与状态栏步数自动读取未做（实开只证明能打开，步数由 `check` 静态核对）；`dvp-signal-map` 信号地图暂未提供，先组合 `dvp-device-usage`／`dvp-nets` 与解码报告。
 
 ### 西门子 `.smart`
 

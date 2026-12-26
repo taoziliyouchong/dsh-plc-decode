@@ -115,7 +115,7 @@ async function runShell(ctx, command, workdir, signal, exec) {
 /** 跑一个 Node 脚本（本插件 assets 里的 .mjs），失败抛错。 */
 async function runNode(ctx, script, argv, workdir, signal, exec) {
   if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
-  const { out, err, exitCode } = await runShell(ctx, `& node ${psq(script)} ${argv.map(psq).join(' ')}`, workdir, signal, exec)
+  const { out, err, exitCode } = await runShell(ctx, `& ${psq(process.execPath)} ${psq(script)} ${argv.map(psq).join(' ')}`, workdir, signal, exec)
   if (exitCode !== 0) throw new Error(`脚本退出码 ${exitCode}\n${err || out || '(无输出)'}`)
   return out
 }
