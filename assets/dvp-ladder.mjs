@@ -139,7 +139,7 @@ async function renderNet(spec) {
   const dir = mkdtempSync(join(tmpdir(), 'dvp-lad-'))
   const f = join(dir, 'n.json')
   writeFileSync(f, JSON.stringify(spec), 'utf8')
-  const { stdout } = await pExecFile(process.execPath, [LAD_BRANCHES, f], { encoding: 'utf8', maxBuffer: 8 << 20 })
+  const { stdout } = await pExecFile(process.execPath, [LAD_BRANCHES, f], { encoding: 'utf8', maxBuffer: 8 << 20, windowsHide: true })
   return stdout.replace(/\s+$/, '')
 }
 

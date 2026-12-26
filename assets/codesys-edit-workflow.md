@@ -125,7 +125,7 @@ A 值、cfg 里除记录数以外的项、type，都仍属未验证的改动范�
 
 判据：新增对象的 `.meta` 末位标记要与本工程自己对象的一致（当前软件写出的对象末位是 1119；从旧工程原样搬来的对象末位是 1118 或别的数字）。
 
-做法：无头（`--noUI`）脚本接口只用于读取诊断，禁止用来创建、改写或保存工程；插件不再提供无头写入工具。需要软件生成新对象时，由人在可见的 LeadSys 界面里新建并保存；无人界面条件时只能按二进制格式直接写入，再重新解码核对，最后由人在可见界面打开确认。
+做法：无头（`--noUI`）脚本接口只用于读取诊断，禁止用来创建、改写或保存工程；插件不再提供无头写入工具。需要软件生成新对象时，由人在可见的 LeadSys 界面里新建并保存；无人界面条件时只能按二进制格式直接写入，再重新解码核对，最后用 `codesys-open-check` 做无界面实开确认。
 
 ## 解码产物的语义索引与上下文查询
 
@@ -166,7 +166,7 @@ python persistent_clean.py 原.project 输出.project --vars "命名空间.变�
 
 三处不同步的后果：声明删了、`PersistentVars` 里还留着 → 那几行在编辑器里变红（找不到源变量）；声明在、`PersistentVars` 里漏登记 → 编译报 C0244，变量不保持、掉电回初值（位置点这类参数会归零）。
 
-改后验证：重新解码，目标变量不再出现在任何程序对象、实例清单或在役持久变量中；`Dummy__` 占位只留在二进制注册表。跑 `check_edit.py` 的 `structure`、`persistent-format`、`persistent`、`identref`、`addrspan`：`persistent` 不把 `Dummy__` 占位当成存活变量或缺失声明；变量集合与原件比对会如实报告少掉目标变量，这是预期差异。原工程本来就有的登记不一致、未登记声明或排版提示，不应算到本次改动头上。工具回归：`assets/codesys-tools/test_persistent_clean.py` 与 `assets/codesys-tools/test_check_edit.py`；最后仍由人用软件实开确认。
+改后验证：重新解码，目标变量不再出现在任何程序对象、实例清单或在役持久变量中；`Dummy__` 占位只留在二进制注册表。跑 `check_edit.py` 的 `structure`、`persistent-format`、`persistent`、`identref`、`addrspan`：`persistent` 不把 `Dummy__` 占位当成存活变量或缺失声明；变量集合与原件比对会如实报告少掉目标变量，这是预期差异。原工程本来就有的登记不一致、未登记声明或排版提示，不应算到本次改动头上。工具回归：`assets/codesys-tools/test_persistent_clean.py` 与 `assets/codesys-tools/test_check_edit.py`；最后用 `codesys-open-check` 做无界面实开确认。
 
 ## 删对象
 
@@ -176,7 +176,7 @@ python persistent_clean.py 原.project 输出.project --vars "命名空间.变�
 
 **预编译缓存**：`applicationcontext.<GUID>.precompileinfo.auxiliary` 里存着一份已编译对象的 `$<GUID>` 清单。删掉对象后这份清单里仍留着那个 GUID，软件可能按清单去取已经不存在的东西。这份文件是缓存，整个删掉即可，软件会重新预编译。
 
-三处改完，重新解码要能过、其余对象逐字节不变、结构体检与改动前同状态；软件能否打开仍只有人能答。
+三处改完，重新解码要能过、其余对象逐字节不变、结构体检与改动前同状态；软件能否打开用 `codesys-open-check` 做无界面实开验证。
 
 **对应的检查项**（`check_edit.py`）：`--only objpair` 查 `.object` 与 `.meta` 成对、`--only taskcalls` 查任务对象的调用项数与配置区末值一致。改完先跑这两项，比等到软件报错快。
 
@@ -185,5 +185,5 @@ python persistent_clean.py 原.project 输出.project --vars "命名空间.变�
 - 手工拼对象文件（复制别的工程的 `.object`／`.meta`）不在可行范围：写法号对不上，软件整包拒绝；需要软件生成的对象由人在可见界面新建保存。
 - 改 `A` 值、`cfg` 里除记录数以外的项、`type` 都没有验证过，不在可行范围。
 - 共享字符串表不要删条目：索引一动，全工程对象跟着错位。删内容、留索引是安全的。
-- 早前试过「合并保持段」「删带 AT 地址的声明」「删文本空行」，LeadSysStudio 打开报「包含无法加载的数据」——那是改声明文本与记录顺序；本页是改记录引用序列，按本页改法删声明、三处同步清持久变量、清空白记录都做得到，解码器能全过；但软件能否打开只有人能答，改完必须由人打开确认。
+- 早前试过「合并保持段」「删带 AT 地址的声明」「删文本空行」，LeadSysStudio 打开报「包含无法加载的数据」——那是改声明文本与记录顺序；本页是改记录引用序列，按本页改法删声明、三处同步清持久变量、清空白记录都做得到，解码器能全过；但软件能否打开只看实开结果：改完必须用 `codesys-open-check` 做无界面实开验证。
 - 工程保护的用户与密码哈希在工程根对象（ProjectRoot）里，是 IArchivable XML，别动它。

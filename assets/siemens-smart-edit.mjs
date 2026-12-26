@@ -7,7 +7,7 @@ import { addVarLabel } from './siemens-smart/smart-var-label-add.mjs'
 import { editSmartNetwork } from './siemens-smart/smart-network-edit.mjs'
 import { addSmartNetwork } from './siemens-smart/smart-network-add.mjs'
 
-const OUTPUT_NOTE = '只写新文件，原件保留；已做解压回读与结构校验。本工具不启动任何软件，不生成编译 STL，实际打开或编译结果由用户在可见界面确认。'
+const OUTPUT_NOTE = '只写新文件，原件保留；已做解压回读与结构校验。本工具不启动任何软件，不生成编译 STL；软件实开验证用 plc-hidden-open（隐藏窗口），编译结果以软件为准。'
 
 function checkFile(file, label) {
   if (!file || typeof file !== 'string') throw new Error(`缺少 ${label}：.smart 文件路径`)
@@ -70,7 +70,7 @@ async function runSmartEdit(args) {
 export function registerSmartEdit(ctx) {
   ctx.tools.register({
     name: 'smart-edit',
-    description: '受控直改西门子 S7-200 SMART .smart 二进制，只读写文件，不启动或关闭任何软件。按 action 分发：comment 在指定空段落批注槽写 GBK 批注（slot 为解压正文偏移）；add-var-label 给未命名 VW 地址新增一个变量标签（单条，GBK 4 或 8 字节，工程无原生命名 VW 时用已证实属性尾并与工程原生记录交叉核对）；edit-network 在指定 POU 的指定 LAD 网络内把空水平连线改成串联常闭触点，或把指令盒的非负整数常量实参改成 0..4294967295，被改网络按未编译 LAD 形态写回；add-network 在 POU 末尾新增未编译网络：给 fromNetwork 克隆已有网络，或给 rung 按“1..8 个串联 NO/NC 触点 + 一个 SET/RESET 线圈（置位/复位个数1）”由工程自身原生单元模板合成单行梯形图，用于启保停等测试逻辑。触点与线圈操作数按工程自身编码写入：符号文本形态填已存在符号名，地址引用形态填直接位地址（I/Q/M/V/SM/T/C）。整数常量保留原有符号性、进制与位宽，超范围时按已观察到原生宽度加宽。永远 output≠file，原件保留；写后自动解压回读、重解析并核对未改区域。不支持改已有符号、批量新增、删除触点或指令盒、多行并联手绘、生成编译 STL；实开或编译结果由用户确认。',
+    description: '受控直改西门子 S7-200 SMART .smart 二进制，只读写文件，不启动或关闭任何软件。按 action 分发：comment 在指定空段落批注槽写 GBK 批注（slot 为解压正文偏移）；add-var-label 给未命名 VW 地址新增一个变量标签（单条，GBK 4 或 8 字节，工程无原生命名 VW 时用已证实属性尾并与工程原生记录交叉核对）；edit-network 在指定 POU 的指定 LAD 网络内把空水平连线改成串联常闭触点，或把指令盒的非负整数常量实参改成 0..4294967295，被改网络按未编译 LAD 形态写回；add-network 在 POU 末尾新增未编译网络：给 fromNetwork 克隆已有网络，或给 rung 按“1..8 个串联 NO/NC 触点 + 一个 SET/RESET 线圈（置位/复位个数1）”由工程自身原生单元模板合成单行梯形图，用于启保停等测试逻辑。触点与线圈操作数按工程自身编码写入：符号文本形态填已存在符号名，地址引用形态填直接位地址（I/Q/M/V/SM/T/C）。整数常量保留原有符号性、进制与位宽，超范围时按已观察到原生宽度加宽。永远 output≠file，原件保留；写后自动解压回读、重解析并核对未改区域。不支持改已有符号、批量新增、删除触点或指令盒、多行并联手绘、生成编译 STL；软件实开验证用 plc-hidden-open（隐藏窗口）。',
     parameters: {
       type: 'object',
       properties: {

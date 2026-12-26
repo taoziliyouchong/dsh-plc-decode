@@ -57,7 +57,7 @@ $out | ConvertTo-Json -Depth 6 -Compress
   fs.writeFileSync(tmp, '\ufeff' + ps, 'utf8')
   try {
     const raw = execFileSync(PS32, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tmp], {
-      encoding: 'utf8', maxBuffer: 64 << 20, timeout: 180000,
+      encoding: 'utf8', maxBuffer: 64 << 20, timeout: 180000, windowsHide: true,
     })
     fs.rmSync(tmp, { force: true })
     return JSON.parse(raw.trim() || '{}')

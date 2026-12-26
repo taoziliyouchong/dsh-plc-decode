@@ -12,9 +12,11 @@
 - **台达 WPLSoft `.dvp`（设备批注与等长记录）**：工具 `dvp-edit` 改 GBK 设备批注（变量名、注释），或按精确命中数等长替换程序格子里的 5 字节记录（同型寄存器、位、常数换址）；改后静态复核差异。
 - **西门子 S7-200 SMART `.smart`（变量标签、批注、LAD 程序段）**：工具 `smart-edit` 四类受控动作——写段落批注、给未命名 VW 新增变量标签、改已有 LAD 网络（插入串联常闭触点、改整数常量实参）、在 POU 末尾新增程序段（克隆已有网络，或按原生模板合成单行「串联触点 ＋ SET/RESET 线圈」rung）；写后自动解压回读、重解析并核对未改区域。
 
-另外，台达 DIAScreen `.dpa` 的已有控件变量地址可用 `dpa-edit` 改到新文件并做地址体检；触摸屏文本也能改：`fstudio-edit`／`wincc-edit`／`ebpro-edit` 分别处理 FStudio 元件文字与文本库表、WinCC 项目文本导出表与 EBpro `.lbl` 文字标签库（见「改程序（修改侧）」）。同一插件行也承接触摸屏（HMI）工程解码：画面、控件、变量与地址，威纶通 EasyBuilder Pro 读编译产物解出画面、文字对象、报警事件与文字库，台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
+另外，台达 DIAScreen `.dpa` 的已有控件变量地址可用 `dpa-edit` 改到新文件并做地址体检；触摸屏控件“按文字自动调整大小”可用 `hmi-autoresize` 关闭；触摸屏文本也能改：`fstudio-edit`／`wincc-edit`／`ebpro-edit` 分别处理 FStudio 元件文字与文本库表、WinCC 项目文本导出表与 EBpro `.lbl` 文字标签库（见「改程序（修改侧）」）。同一插件行也承接触摸屏（HMI）工程解码：画面、控件、变量与地址，威纶通 EasyBuilder Pro 读编译产物解出画面、文字对象、报警事件与文字库，台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
 
-**默认只读，修改受控**：解码、对比、体检都不改动原文件；程序直改、`.dpa` 地址直改与触摸屏文本回写都只用文件级读写，不启动、不关闭任何工程软件；输出默认写到新文件、原件保留（EBpro 文字标签库就地写回须显式开启并自动留 `.bak`）。规则、判据、参考实现与专用工具随包提供，改什么由你决定——改前自留备份，改完体检，能不能被软件打开或编译仍要人在可见界面打开确认。无头（`--noUI`）脚本接口只用于读取诊断；未开放的改动不做承诺（见「已知边界」）。
+**默认只读，修改受控**：解码、对比、体检都不改动原文件；程序直改、`.dpa` 地址直改与触摸屏文本回写都只用文件级读写，不启动、不关闭任何工程软件；输出默认写到新文件、原件保留（EBpro 文字标签库就地写回须显式开启并自动留 `.bak`）。规则、判据、参考实现与专用工具随包提供，改什么由你决定——改前自留备份，改完体检，软件实开验证默认走隐藏窗口（`plc-hidden-open` / `hmi-hidden-open` / `codesys-open-check`），编译与行为正确仍由人确认。无头（`--noUI`）脚本接口只用于读取诊断；未开放的改动不做承诺（见「已知边界」）。
+
+**不打扰用户操作**：AI 与程序交互默认走隐藏窗口——软件实开验证在独立隐藏桌面打开临时副本，不切桌面、不抢焦点、不模拟键鼠、不读写剪贴板；同软件已运行时拒开，只操作自己启动的窗口与进程，只读临时副本。用户特别申明可见时才可见。入口：`plc-hidden-open`、`hmi-hidden-open`（技能 `hidden-open-workflow`）。
 
 ## 支持的工程文件
 
@@ -97,10 +99,15 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `dvp-diff` | 新旧两个 `.dvp` 差在哪：段数、指令数、首个不同指令 |
 | `smart-edit` | 西门子 S7-200 SMART `.smart` 受控直改（只写新文件，不启动软件）：`comment` 写段落批注；`add-var-label` 给未命名 VW 新增一个变量标签；`edit-network` 把指定 LAD 网络空水平连线改成串联常闭触点、或改指令盒非负整数常量实参；`add-network` 克隆同 POU 已有网络到末尾，或按 `rung` 用工程原生模板合成单行串联触点＋SET/RESET 线圈；写后解压回读、重解析并核对未改区 |
 | `codesys-edit-check` | 改后容器体检：与基线比 zip 条目序列、压缩方式与条目属性，并列出字节不同的条目；同时核对软件实开标记 openable（就地改工程必跑） |
-| `codesys-libs` | 只读检查库能否加载：把工程复制到临时目录，让编辑器无界面只打开／关闭临时副本，列出「不能打开库」的原文（编译前先知道缺哪些库） |
-| `codesys-open-check` | 软件实开检查：复制到临时目录，用编辑器无界面只打开／关闭临时副本，回答「软件能不能加载」；真实打开通过时按当前文件内容 SHA-256 登记 openable=true，打不开撤销同内容标记（改完必跑） |
+| `codesys-libs` | 只读检查库能否加载：把工程复制到临时目录，让编辑器无界面只打开／关闭临时副本，列出「不能打开库」的原文；打不开或脚本没走完时报「库检查未完成」，不判通过（编译前先知道缺哪些库） |
+| `codesys-open-check` | 软件实开检查：复制到临时目录，用编辑器无界面只打开／关闭临时副本，回答「软件能不能加载」；真实打开通过时按当前文件内容 SHA-256 登记 openable=true；打不开时给出失败原文与原因分类，脚本没走完时报最后阶段与编辑器输出，并撤销同内容标记（改完必跑） |
+| `plc-hidden-open` | PLC 工程软件实开验证（隐藏窗口/无界面）：把工程复制到临时目录，在独立 Win32 隐藏桌面启动软件打开副本——台达 `.dvp`→WPLSoft、西门子 `.smart`→STEP 7-Micro/WIN SMART、欧姆龙 `.cxp`/`.cxt`→CX-Programmer，窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；雷赛 `.project`→LeadSys Studio `--noUI` 无界面打开。返回是否打开通过、主窗口标题、错误弹窗与窗口截图路径；只读临时副本，不改原件 |
+| `hmi-hidden-open` | 触摸屏工程软件实开验证（隐藏窗口）：把工程或工程目录复制到临时目录，在独立 Win32 隐藏桌面启动对应组态软件打开临时副本——WinCC flexible SMART（.hmismart）、FStudio（.fsprj）、EasyBuilder Pro（.emtp）、NB-Designer（.nbp）、McgsPro/LSTP（.mcp/.mcgs）、DIAScreen（.dpa），窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；返回是否打开通过、主窗口标题、错误窗口与截图路径。只读临时副本，不改原件；找不到软件或需要管理员权限（UAC）时如实报未通过，不冒充通过 |
 | `dpa-edit` | 台达 DIAScreen `.dpa` 控件变量地址直改（纯二进制，不启动软件）：`list` 只读列画面／元件／现有地址字段，`set` 只改指定元件已有的读写地址字段并写到新文件（不能等于原件），`check` 对照原件复核容器、长度、gzip 与变动范围 |
+| `hmi-autoresize` | 关闭触摸屏工程控件的“按文字/字体自动调整大小”设置（同名异名一起关）：台达 `.dpa` 把每个元件 `AutoResizeByText` 置 0；西门子 `.hmismart` 把屏幕项 `FitToLargest` 置 false（TextField／DateTimeField 缺项补写，因默认开）、`AutoSizing=AdaptBorder` 改 `None`。`scan` 只读统计，`apply` 先备份原件到 `backupDir` 再原地关闭并逐文件回读复核；威纶通 `.emtp` 加密改不了、FStudio/NB/MCGS 无该逐控件设置，会如实说明 |
 | `dvp-edit` | 台达 WPLSoft `.dvp` 受控直改（实验性，不启动软件，输出新文件、原件保留）：`list` 只读定位头部已用格子字节数／列数／行表／Device Comment，`set-comment` 只改 GBK 明文设备批注，`patch-records` 按精确命中数等长换格，`check` 对照基线做静态结构检查与差异汇总；能否打开／编译要人用 WPLSoft 实开确认 |
+
+**软件交互默认**：AI 与程序交互一律走隐藏且不主动影响用户操作（独立隐藏桌面／无界面），不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），除非用户特别申明；实开验证入口为 `plc-hidden-open`（PLC）与 `hmi-hidden-open`（触摸屏）。
 
 ### 斜杠命令（人直接执行）
 
@@ -143,6 +150,8 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `smart-edit-workflow` | 西门子 `.smart` 直接改文件的规则：四类受控动作（段落批注、VW 变量标签、LAD 网络定点修改、克隆或按模板新增程序段）、参数、拒写条件、写后复核与边界 |
 | `hmi-decode-workflow` | 触摸屏各格式的读取流程（`.hmismart` 数据库直读、`.dpa` 等） |
 | `ladder-workflow` | 文字梯形图的排版规范与自动成图 |
+| `hidden-open-workflow` | 隐藏窗口实开验证的入口与边界：PLC 与触摸屏工程的隐藏实开、不抢焦点、同软件已开拒开、只读临时副本 |
+| `hmi-autoresize-workflow` | 关闭触摸屏控件“按文字自动调整大小”的规范表与检查表：`.dpa` 与 `.hmismart` 开关位置与默认、只动目标开关的边界、西门子属性 blob 与改库流程、改后零残留/解码/实开复核 |
 
 ## 输出位置
 
@@ -213,8 +222,8 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 | 解码程序 | 现在能部分改什么 | 入口 | 改完怎么验 |
 |---|---|---|---|
 | CoDeSys / LeadSysStudio `.project` | 文本行、声明、记录、任务调用项、持久变量；新增 Action 对象；地址批量比较排序 | 技能 `codesys-edit-workflow` ＋ `assets/codesys-tools/` 参考实现 | `/codesys-verify` 静态体检、`codesys-edit-check` 容器体检、`codesys-libs`、`codesys-open-check` 实开验证并登记可打开标记 |
-| 台达 WPLSoft `.dvp` | 设备批注（变量名、注释）；5 字节程序格的等长换址（同型寄存器、位、常数） | 工具 `dvp-edit` ＋技能 `delta-dvp-edit-workflow` | `check` / `/dvp-edit-check` 静态复核，WPLSoft 实开编译由人确认 |
-| 西门子 S7-200 SMART `.smart` | 段落批注；单个 VW 变量标签；LAD 网络串联常闭触点与整数常量实参；克隆网络或用原生模板合成单行 rung 新增程序段 | 工具 `smart-edit` ＋技能 `smart-edit-workflow` | 写后自动解压回读、重解析、核对未改区；软件实开/编译由人确认 |
+| 台达 WPLSoft `.dvp` | 设备批注（变量名、注释）；5 字节程序格的等长换址（同型寄存器、位、常数） | 工具 `dvp-edit` ＋技能 `delta-dvp-edit-workflow` | `check` / `/dvp-edit-check` 静态复核，软件实开验证用 `plc-hidden-open`（隐藏窗口），编译由人确认 |
+| 西门子 S7-200 SMART `.smart` | 段落批注；单个 VW 变量标签；LAD 网络串联常闭触点与整数常量实参；克隆网络或用原生模板合成单行 rung 新增程序段 | 工具 `smart-edit` ＋技能 `smart-edit-workflow` | 写后自动解压回读、重解析、核对未改区；软件实开验证用 `plc-hidden-open`（隐藏窗口），编译由人确认 |
 
 ### 西门子 `.smart`
 
@@ -236,12 +245,12 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 - 新增动作对象：`assets/codesys-tools/add_action.py`——给已有 `PROGRAM` 追加一个真正的 Action（独立记录容器，带自己的 GUID 与指回父程序的 `.meta`）；克隆现有动作的 `.meta`、`.object` 结构，新增字符串表与 zip 条目。只建动作对象，父程序里的调用语句按需另写；写后重新解码确认新动作归属与正文。
 - 清持久变量：`assets/codesys-tools/persistent_clean.py`——按「命名空间.变量名」三处同步清除持久变量（删 `VAR_GLOBAL PERSISTENT*` 段里的声明、删 `PersistentVars` 的「生成注释 + 实例路径」对、把 `persistentvarlists.auxiliary` 注册表对应路径改为 `Dummy__` 删除占位）；不重排其它变量的序号、偏移或地址，只写新文件、原件保留，`check_edit.py` 的 `persistent` 项不把 `Dummy__` 占位当成存活变量。
 - 地址批量解析、比较、排序：`assets/codesys-tools/addr_compare.py`，纯标准库、可 import 可命令行；IEC 按区域（I→Q→M）分组、区内按真实起始位置排，起始相同由粗到细（长字→双字→字→字节→位）；`%MX` 尾号是字节号、`%MW` 尾号是字号（起始字节＝字号×2），尾号相同不代表同一位置；台达按器件类型（X→Y→M→S→T→C→D）分组、同类型按编号与位号；跨区域／类型只分组排列，不判物理重叠。CoDeSys 解码的地址索引也走这一个核心。
-- 无头只读诊断：`--noUI` 脚本接口只用于读取诊断。插件不提供无头写入工具——需要软件自己生成的新对象或要由软件保存的改动，由人在可见的 LeadSys 界面里新建／保存；其余按二进制格式直接改，再重新解码核对，最后由人在可见界面打开确认。
+- 无头只读诊断：`--noUI` 脚本接口只用于读取诊断。插件不提供无头写入工具——需要软件自己生成的新对象或要由软件保存的改动，由人在可见的 LeadSys 界面里新建／保存；其余按二进制格式直接改，再重新解码核对，最后用 `codesys-open-check` 做无界面实开确认。
 - 改后体检：`/codesys-verify <改后工程> [原件]`（检查项 `structure` / `objpair` / `storefmt` / `taskcalls` / `orphans` / `persistent` / `persistent-format` / `openable` / `emptyseg` / `addrspan` / `identref` / `varset` / `indent` / `fastcmp` / `zip-format`，`--list` 看清单、`--only` / `--skip` 挑项、`--extra` 加载外部检查）；`persistent-format` 查 `PersistentVars` 登记源的段头、`END_VAR`、登记语句与生成注释是否完整；`taskcalls` 查调用列表的 `0x29` 分隔、`0x11` 项尾、`0x00` 结束符与项数；`openable` 只认编辑器对当前文件内容真实打开通过后登记的标记。`check_edit.py <工程> --decoded <解码目录> --only semantic` 再核对语义索引、`pous/` 行号、调用与读写点、`地址索引.csv` 与索引导航口径。`codesys-edit-check` 用改前副本当基线，查 zip 条目序列、压缩方式与属性有没有变，并核对 `openable` 标记。
 - 采样值规则：编码器位置、计数、速度等每周期可能跨多步变化的量，不用单等于某个具体数值去捕捉；改用区间、滞回、锁存、变化检测或硬件捕捉。`fastcmp` 扫描 ST 中涉及这类量的单等于比较并报出，静态检查通过不等于动态语义已证实，采样路径仍要人工复核。规则见随包技能 `codesys-edit-workflow`。
-- 库与打开验证：`codesys-libs` 把工程复制到临时目录，让编辑器无界面只打开／关闭临时副本，抓「不能打开库」的原文；`codesys-open-check` 用临时副本让编辑器自己只读打开，回答「能不能加载」并登记实开标记 openable=true（按文件内容 SHA-256 绑定，打开失败撤销同内容标记）——手工拼对象、跨工程搬文件这类静态检查看不出的问题，只有这一步能兜住。原路径工程不交给无头进程；无头脚本只打开／关闭，不保存。
+- 库与打开验证：`codesys-libs` 把工程复制到临时目录，让编辑器无界面只打开／关闭临时副本，抓「不能打开库」的原文，打不开或脚本没走完时报「库检查未完成」、不判通过；`codesys-open-check` 用临时副本让编辑器自己只读打开，回答「能不能加载」并登记实开标记 openable=true（按文件内容 SHA-256 绑定，打开失败撤销同内容标记），打不开时给出失败原文与原因分类，脚本没走完时报最后阶段与编辑器输出——手工拼对象、跨工程搬文件这类静态检查看不出的问题，只有这一步能兜住。原路径工程不交给无头进程；无头脚本只打开／关闭，不保存。
 - 编辑器位置：这几个工具要本机的 LeadSys Studio；路径与 profile 取工具参数、环境变量 `LEADSYS_STUDIO_EXE` / `LEADSYS_PROFILE`，或在安装目录 `CODESYS\Common` 下找。找不到时报一句缺什么，不猜路径。
-- 能不能被软件打开只有软件能答：解码器过得去不等于编辑器能加载；改完必须由人打开确认。工程被软件保存过之后，先重新解码再谈后续，别拿改完那次的结果当现状。
+- 能不能被软件打开只有软件能答：解码器过得去不等于编辑器能加载；改完必须用 `codesys-open-check` 做无界面实开验证。工程被软件保存过之后，先重新解码再谈后续，别拿改完那次的结果当现状。
 
 ### 台达 DIAScreen `.dpa` 控件地址
 
@@ -256,7 +265,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 台达 WPLSoft `.dvp` 的修改侧只做两个受控动作：改 `Device Comment` 的 GBK 明文设备批注；按精确命中数等长替换程序格子里的 5 字节记录。只写新文件，不启动 WPLSoft，原件保留。
 
 - 工具 `dvp-edit`：`list` 只读定位头部已用格子字节数、列数、行表与 `Device Comment`；`set-comment` 按 `updates`（`{地址: 批注}`）只重建批注文本，新增或改写已有地址、空串删除，文本单行且 GBK 可编码；`patch-records` 按 `changes`（每项 `from`、`to` 为 10 位十六进制 5 字节记录，`expect` 为精确命中数）只在程序格子范围整格匹配，任一命中数不符就不写文件；`check --baseline` 对照基线汇总结构不变量、批注差异、改动区间与变动的 5 字节格。`set-comment` 与 `patch-records` 必须给 `output`，且不能等于原件。
-- 边界：只改批注时程序区、头部、尾结构逐字节不动；等长换格不改列数、行长与行表。格子位置参与串并联语义，不重排、不压缩空槽；比较与分支的收尾编码不凭读侧渲染互换。不同 WPLSoft 版本或机型的行表编码未识别时，工具会明说只覆盖已识别部分，不做行级修改。静态检查通过只说明结构自洽，能否打开、编译、运行由人在可见 WPLSoft 实开确认；插列、克隆行、扩 DBON／窗口仍属实验性，不由本工具承诺。
+- 边界：只改批注时程序区、头部、尾结构逐字节不动；等长换格不改列数、行长与行表。格子位置参与串并联语义，不重排、不压缩空槽；比较与分支的收尾编码不凭读侧渲染互换。不同 WPLSoft 版本或机型的行表编码未识别时，工具会明说只覆盖已识别部分，不做行级修改。静态检查通过只说明结构自洽，软件能否打开用 `plc-hidden-open`（隐藏窗口）实开验证，编译、运行由人确认；插列、克隆行、扩 DBON／窗口仍属实验性，不由本工具承诺。
 - 规则见随包技能 `delta-dvp-edit-workflow`（点名加载）；内部脚本在 `assets/dvp-tools/dvp_edit.py`。
 
 ### 触摸屏文本表与文字标签库
@@ -266,6 +275,13 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 - **威纶通 EBpro**：工具 `ebpro-edit`（`scan`／`apply`／`check`）。`apply` 按 TSV 映射写目标语言槽（默认只补未译／中文残留；改已译错译要 `overwrite=true`；`inplace=true` 就地写回并自动留 `.bak`）；`check` 验条目数、名称、状态数、槽数、结束标记全等，源槽未动，目标槽无空无中文残留。只改 `.lbl` 文字标签库导出件，不改 `.emtp` 工程本体，厂商软件实开由人确认。
 - 脚本在 `assets/hmi-i18n/`（`fstudio_i18n.py`、`wincc_i18n.py`、`ebpro_lbl_i18n.py`、`tw_phrases.tsv`）。工具只读写表与标签库，不启动工程软件；回写后的表能否被厂商软件导入并生效由人确认。
 
+### 触摸屏控件自动调整大小
+
+工具 `hmi-autoresize` 关掉触摸屏工程控件“按文字／字体自动调整大小”的设置：`.dpa` 把每个 Element 的 `AutoResizeByText` 置 0；`.hmismart` 把屏幕项的 `FitToLargest` 置 false（TextField／DateTimeField 缺项补写，因默认开）、`AutoSizing=AdaptBorder` 改 `None`。`scan` 只读统计，`apply` 必须先给 `backupDir` 备份原件，再把改后结果逐文件回读复核；`.emtp` 本体加密改不了，FStudio／NB／MCGS 没有该逐控件设置，会如实说明。
+
+- 规则见随包技能 `hmi-autoresize-workflow`（点名加载）；脚本在 `assets/hmi-autoresize/wincc-autoresize.ps1`，WinCC 属性 blob 改库辅助程序在 `assets/hmi-autoresize/bin/wincc-autoresize.exe`（源码 `src/`）。
+- 边界：只动目标开关，不改几何位置/大小、文字、地址、脚本，不删控件；`.hmismart` 改库需本机有 WinCC flexible SMART 与 SQL Server LocalDB，低版本转换确认框停在“未完成”不当作改坏；软件实开由 `hmi-hidden-open` 验证。
+
 ## 已知边界
 
 - 改 `.project`：只覆盖 CoDeSys V3.5 系（含 LeadSysStudio 保存的工程）的直接改二进制；台达 `.dvp` 走 `.dvp` 修改侧，西门子 `.smart` 走 `smart-edit`。改 `A` 值、`cfg` 里除记录数以外的项、`type` 都未验证；共享字符串表不要删条目（索引一动全工程错位）；工程根对象（ProjectRoot）里的用户与密码哈希别动。`add_action.py` 只新增动作对象，不改父程序正文，父程序中的调用语句需另写。
@@ -273,6 +289,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 - 改 `.dvp`：只覆盖已识别的格子图与 `Device Comment` 结构；设备批注与等长换格之外的动作未作为通用能力提供。行表编码未识别的保存变体不做行级修改。改后静态检查不代替 WPLSoft 实开、编译或运行验证。
 - 改 `.dpa`：只改已有控件的读写地址字段；不负责新增／删除控件、改宏或改内嵌块。`dpa-decode` 的控件地址体检按读写字段格式与元件类型职责判缺地址或格式不合法（系统功能动作名如登录、改口令不算地址错误），结论是静态提示，最终以 DIAScreen 实际编译／打开为准。
 - 改触摸屏文本：覆盖 FStudio 元件文字与文本库表、WinCC 项目文本导出表（Screens／Others／Messages）、EBpro `.lbl` 文字标签库；不直接改工程本体。`.xls` 表读写依赖本机 Excel 或 LibreOffice Kit（环境变量 `WINCC_LO_KIT`／`WINCC_LO_NODE`），`fstudio-edit` 的 `.xls` 另需 `xlrd`／`xlwt`。
+- 关自动调整大小：只覆盖台达 `.dpa` 与西门子 `.hmismart`；`.emtp` 本体加密不可改，FStudio／NB／MCGS 无该逐控件设置。`apply` 会原地改工程，必须先给 `backupDir`；改后能否在厂商软件打开仍需人工确认（或用 `hmi-hidden-open` 看隐藏实开结果）。
 - 欧姆龙 `.cxp`/`.cxt`：只做解压、原生文本解析与归档，不还原梯形图图形或串并联画法，不做指令语义推断；助记符参考表只用于核对词汇归属，不含数值功能码映射、操作数规则或语义。
 - 触摸屏工程：`.hmismart` 是 SQL Server 数据库文件，画面 / 元件 / 文本的归属链从表里 join 出来；本机没有 LocalDB 时退回二进制扫描，只能出对象名与无归属文本，拿不到画面归属。旁系 `{{GUID}}.data`（ES2RT 序列化流）仍可补变量名、控件名与绑定候选。繁易工程若没建变量，控件地址只在 `Bin\fshmi.bin` 的动作表里；昆仑通态工程需本机有 `.mcp` 样本才能验证。
 - 威纶通 EasyBuilder Pro：`.emtp` 本体压缩加密，只能读同工程的编译产物 `.exob`，表里反映的是**编译当时**的工程（工程改过要先重新编译）；编译产物只带源语言，没有译文。画面归属由对象流分段推定，表里的 x/y/w/h 是文字框度量，不是画面坐标。
@@ -287,7 +304,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 
 ```sh
 npm run check                 # 语法检查
-npm run smoke                 # 装载插件 + 核对注册面（工具 34 个 / 命令 23 个）
+npm run smoke                 # 装载插件 + 核对注册面（工具 37 个 / 命令 23 个）
 npm run smoke -- <工程文件>    # 额外对一个真实工程跑端到端解码，核对产物落盘
 npm run build:client          # 改过 view/entry.jsx 后重新打包侧栏界面
 npm run check:client          # 核对 view/client.js 与源码一致
@@ -306,12 +323,16 @@ assets/smart-lad.mjs        旧平铺指令解析脚本（仅作兼容参考与 
 assets/smart-opcal.mjs      比较指令语法核对脚本（由 smart-opcal 工具调用）
 assets/smart-read-project-workflow.md  .smart/.smartlib 读取方法论（技能正文）
 assets/plc-decode-workflow.md 解码总纲（技能正文）
+assets/hidden-open-workflow.md  隐藏窗口实开验证规范（技能正文）
 assets/delta-dvp-workflow.md 台达 DVP 读取与编程辅助（技能正文）
 assets/smart-net-trace.mjs  网络轨迹脚本（由 smart-net-trace 工具调用）
 assets/dvp-quickread.mjs    三格式语义导航生成器（DVP / SMART / CoDeSys 的速读、语义索引与地址索引）
 assets/omron/               欧姆龙 CX-Programmer 解码：cxp-codec.mjs（DCL 解压）、cxt-parser.mjs（原生文本解析）、omron-decode.mjs（识别、归档与报告）、instruction-ref.mjs（助记符参考查询；ref/ 离线词表）
 assets/hmi-i18n-edit.mjs    fstudio-edit / wincc-edit / ebpro-edit 工具注册（参数校验、动作分发、结果说明）
 assets/hmi-i18n/            触摸屏文本表与文字标签库回写脚本（fstudio_i18n.py、wincc_i18n.py、ebpro_lbl_i18n.py、tw_phrases.tsv）
+assets/hmi-autoresize-edit.mjs  hmi-autoresize 工具注册（参数校验、动作分发、结果说明）
+assets/hmi-autoresize/      触摸屏自动调整大小关闭脚本（wincc-autoresize.ps1）、WinCC 属性改库辅助程序（bin/）与源码（src/）
+assets/hmi-autoresize-workflow.md  触摸屏自动调整大小关闭规范（技能正文）
 assets/siemens-smart-edit.mjs  smart-edit 工具注册（参数校验、动作分发、结果说明）
 assets/siemens-smart/        .smart 直改的底层实现：smart-comment-patch.mjs、smart-var-label-add.mjs、smart-network-edit.mjs、smart-network-add.mjs、smart-lad-codec.mjs（原生 LAD 单元编解码）
 assets/smart-edit-workflow.md  .smart 直改规范（技能正文）
@@ -335,6 +356,8 @@ assets/dpa-edit-workflow.md  台达 .dpa 控件地址直改规则（技能正文
 assets/diascreen-tools/dpa_tools.py  台达 .dpa 控件地址 list／set／check 实现（由 dpa-edit 调用）
 assets/delta-dvp-edit-workflow.md  台达 .dvp 直接改文件的规则（技能正文）
 assets/dvp-tools/dvp_edit.py  台达 .dvp 批注／等长换格／静态复核实现（由 dvp-edit 与 /dvp-edit-check 调用）
+assets/open-check/hidden_open.py  隐藏窗口实开验证脚本（由 plc-hidden-open 调用）
+assets/open-check/hmi_hidden_open.py  触摸屏隐藏窗口实开验证脚本（由 hmi-hidden-open 调用）
 assets/hmismart-db.mjs      .hmismart 数据库直读（附加 LocalDB 查表，出画面/元件/文本/变量/绑定/脚本/报警/调度）
 assets/hmismart-db.ps1      上一条的 PowerShell 半部（复制 + 附加 + 导出 TSV）
 assets/hmismart-decode.mjs  .hmismart 二进制扫描兜底（结构表 + .data 名字/绑定/类型表）

@@ -37,6 +37,7 @@ import { registerSmartEdit } from './assets/siemens-smart-edit.mjs'
 import { platformOf } from './assets/platform.mjs'
 import { detectOmronProject, decodeOmronProject } from './assets/omron/omron-decode.mjs'
 import { applyHmiI18n } from './assets/hmi-i18n-edit.mjs'
+import { applyHmiAutoresize } from './assets/hmi-autoresize-edit.mjs'
 
 export const name = 'dsh-plc-decode'
 export const inject = ['skills', 'tools', 'commands', 'shell', 'sandboxPolicy']
@@ -113,6 +114,8 @@ const CODESYS_TOOLS_DIR = join(ASSETS_DIR, 'codesys-tools')
 const HMI_TOOLS_DIR = join(ASSETS_DIR, 'diascreen-tools')
 /** 台达 .dvp 修改侧脚本目录。 */
 const DVP_TOOLS_DIR = join(ASSETS_DIR, 'dvp-tools')
+/** 隐藏窗口实开验证脚本目录。 */
+const OPEN_CHECK_TOOLS_DIR = join(ASSETS_DIR, 'open-check')
 
 // ───────────────────────── 通用工具 ─────────────────────────
 
@@ -2966,7 +2969,7 @@ async function runDiff(ctx, oldP, newP, signal, base) {
 const SKILLS = [
   {
     name: 'plc-decode-workflow',
-    description: '多品牌 PLC 工程统一解码方法论：五类识别（CoDeSys .project／台达 .dvp／西门子 .smart/.smartlib／欧姆龙 .cxp/.cxt）→ 分发解码 → 输出约定，含各格式判据与产物读法。触摸屏工程见 hmi-decode-workflow。',
+    description: '多品牌 PLC 工程统一解码方法论：五类识别（CoDeSys .project／台达 .dvp／西门子 .smart/.smartlib／欧姆龙 .cxp/.cxt）→ 分发解码 → 输出约定，含各格式判据与产物读法；软件实开默认隐藏（plc-hidden-open）。触摸屏工程见 hmi-decode-workflow。',
     file: 'plc-decode-workflow.md',
   },
   {
@@ -2991,13 +2994,23 @@ const SKILLS = [
   },
   {
     name: 'delta-dvp-edit-workflow',
-    description: '台达 WPLSoft .dvp 直接改文件的规则：格子图列/5字节格、头部已用格子字节数、行表列号与步号、GBK设备批注、能改的等长换址与不能凭读侧渲染乱改的比较/分支收尾编码；改完静态复核并由人用 WPLSoft 实开编译。要改 .dvp 内容或核对写回时加载。',
+    description: '台达 WPLSoft .dvp 直接改文件的规则：格子图列/5字节格、头部已用格子字节数、行表列号与步号、GBK设备批注、能改的等长换址与不能凭读侧渲染乱改的比较/分支收尾编码；改完静态复核，软件实开验证用 plc-hidden-open（隐藏窗口）。要改 .dvp 内容或核对写回时加载。',
     file: 'delta-dvp-edit-workflow.md',
   },
   {
     name: 'smart-edit-workflow',
-    description: '直接改西门子 S7-200 SMART .smart 的规则：按动作选段落批注、变量标签新增、LAD 网络定点修改或同 POU 克隆新增；参数只认文件、输出、POU 名、网络序号、坐标与字段值，写入走插件文件级工具，不启动软件、不生成编译 STL，实开由人确认。要改 .smart 内容或核对写入范围时加载。',
+    description: '直接改西门子 S7-200 SMART .smart 的规则：按动作选段落批注、变量标签新增、LAD 网络定点修改或同 POU 克隆新增；参数只认文件、输出、POU 名、网络序号、坐标与字段值，写入走插件文件级工具，不启动软件、不生成编译 STL，软件实开验证用 plc-hidden-open（隐藏窗口）。要改 .smart 内容或核对写入范围时加载。',
     file: 'smart-edit-workflow.md',
+  },
+  {
+    name: 'hidden-open-workflow',
+    description: 'AI 与程序交互默认走隐藏窗口、不打扰用户操作：PLC 与触摸屏工程的隐藏实开验证入口与边界。接触摸屏/PLC 实开验证或要改软件交互方式时加载。',
+    file: 'hidden-open-workflow.md',
+  },
+  {
+    name: 'hmi-autoresize-workflow',
+    description: '关掉触摸屏工程控件“按文字/字体自动调整大小”的规范表与检查表：各屏型开关的存放与默认、只动目标开关的边界、西门子属性 blob 与改库流程、改后零残留/解码/软件实开复核。要关触摸屏控件自动调整大小或核对改动时加载。',
+    file: 'hmi-autoresize-workflow.md',
   },
 ]
 
@@ -3034,6 +3047,7 @@ export function apply(ctx, config = {}) {
   // 触摸屏（HMI）工程解码：画面/控件/变量/地址，与 PLC 侧共用同一插件行（hmi.js）。
   registerHmi(ctx)
   applyHmiI18n(ctx)
+  applyHmiAutoresize(ctx)
 
   // 梯形图渲染/自动成图（ladder.js）：默认关闭，/ladder on 打开。
   applyLadder(ctx, cfg)
@@ -3742,52 +3756,141 @@ function findProfile(exe, explicit) {
 }
 
 
+/** 实开探测脚本的阶段标记（按写入顺序）：没有 OPENED 也没有 FAILED = 脚本没走完。 */
+const PROBE_STAGES = ['START', 'BEFORE_OPEN', 'OPENED', 'AFTER_OPEN', 'DONE']
+
+/**
+ * 无头打开探测脚本：结果文件按 UTF-8 字节写，异常转成可读文本再写，失败原因不会因为编码写丢。
+ * 只做 projects.open / close；原工程不交给无头进程，调用方传的是临时副本。
+ */
 const OPEN_SCRIPT = (probe, resFile) => `# -*- coding: utf-8 -*-
 RES = r'''${resFile}'''
+PROBE = r'''${probe}'''
+
+
+def text(x):
+    try:
+        if isinstance(x, unicode):
+            return x
+        if isinstance(x, str):
+            try:
+                return x.decode('utf-8')
+            except BaseException:
+                return x.decode('gb18030', 'replace')
+        return unicode(x)
+    except BaseException:
+        return repr(x)
 
 
 def w(msg):
     try:
-        f = open(RES, 'a')
-        f.write(msg + '\\n')
+        u = msg if isinstance(msg, unicode) else text(msg)
+        f = open(RES, 'ab')
+        f.write(u.encode('utf-8', 'replace') + '\\n')
         f.close()
-    except Exception:
-        pass
+    except BaseException:
+        try:
+            f = open(RES, 'ab')
+            f.write(repr(msg).encode('utf-8', 'replace') + '\\n')
+            f.close()
+        except BaseException:
+            pass
 
 
+w('START')
+w('BEFORE_OPEN')
 try:
-    f = open(RES, 'w')
-    f.write('START\\n')
-    f.close()
-except Exception:
-    pass
-
-try:
-    pr = projects.open(r'''${probe}''')
+    pr = projects.open(PROBE)
     w('OPENED')
     try:
         pr.close()
-    except BaseException:
-        pass
+    except BaseException, ce:
+        w('CLOSE_FAILED :: ' + text(ce))
+    w('AFTER_OPEN')
 except BaseException, e:
-    w('FAILED :: %s' % e)
-
+    w('FAILED :: ' + text(e))
+    w('FAILED_REPR :: ' + repr(e))
+w('DONE')
 system.exit(0)
 `
 
+/** 读探测结果文件：阶段标记、失败原文与是否拿到独立打开结果。 */
+function readOpenProbe(resFile) {
+  const raw = existsSync(resFile) ? readFileSync(resFile, 'utf8').trim() : ''
+  const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  const pick = (tag) => {
+    const line = lines.find(l => l === tag || l.startsWith(tag + ' '))
+    return line ? line.slice(tag.length).replace(/^\s*::\s*/, '').trim() : ''
+  }
+  const stages = lines.filter(l => PROBE_STAGES.includes(l))
+  const failed = pick('FAILED')
+  return {
+    raw,
+    lines,
+    opened: lines.includes('OPENED') && !failed,
+    failed,
+    failedRepr: pick('FAILED_REPR'),
+    closeFailed: pick('CLOSE_FAILED'),
+    lastStage: stages.length ? stages[stages.length - 1] : '无',
+  }
+}
 
-const LIBS_SCRIPT = (projPath) => String.raw`# -*- coding: utf-8 -*-
-import io
-PROJ = r'''${projPath}'''
+/** 把打开失败的文本归类：库缺失 / profile 不对 / 文件损坏或不可读 / 文件被占用 / 超时 / 未归类。 */
+function classifyOpenFailure(text, res) {
+  if (/不能打开库|库[^\n]*(未安装|没有安装|缺失)|library[^\n]*(not found|not installed)/i.test(text)) return '库缺失'
+  if (/profile/i.test(text)) return 'profile 不对'
+  if (/占用|正在使用|in use|being used|locked|被锁/i.test(text)) return '文件被占用'
+  if (/损坏|corrupt|invalid|无法打开|读取失败|cannot open/i.test(text)) return '文件损坏或不可读'
+  if (res && res.timedOut) return '超时'
+  return '未归类'
+}
 
+/** 探测失败时的文字：失败原文 + 原因分类；脚本没走完时再给最后阶段、退出码与编辑器输出末尾。 */
+function describeOpenProbe(probe, res) {
+  const log = [String(res?.stdout?.text ?? ''), String(res?.stderr?.text ?? '')].filter(Boolean).join('\n')
+  const head = probe.failed
+    ? probe.failed
+    : `脚本未完成（没有 OPENED 也没有 FAILED）：最后阶段 ${probe.lastStage}，退出码 ${res?.exitCode ?? '未知'}${res?.timedOut ? '，超时' : ''}`
+  const parts = [head, `分类：${classifyOpenFailure(head + '\n' + probe.failedRepr + '\n' + log, res)}`]
+  if (!probe.failed) {
+    const tail = log.trim().split(/\r?\n/).slice(-12).join('\n')
+    if (tail) parts.push(`编辑器输出：\n${tail}`)
+  }
+  return parts.join('\n')
+}
 
-try:
-    proj = projects.open(PROJ)
-    proj.close()
-except BaseException:
-    pass
-system.exit(0)
-`
+/** 复制临时副本、跑无头打开脚本、读结果；临时目录用完即删。 */
+async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix, scriptName }) {
+  const tmp = mkdtempSync(join(tmpdir(), tmpPrefix))
+  try {
+    const copy = join(tmp, 'probe.project')
+    cpSync(abs, copy)
+    const resFile = join(tmp, 'result.txt')
+    const scriptFile = join(tmp, scriptName)
+    writeFileSync(scriptFile, OPEN_SCRIPT(copy, resFile), 'utf8')
+    // --noUI 下编辑器要求 profile 与脚本路径带着引号传进去；PowerShell 直接 & 调用会把内层引号吃掉，
+    // 用 Start-Process -ArgumentList 才留得住。
+    const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
+    const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
+    const spec = ctx.shell.resolve({
+      command: cmd,
+      workdir: dirname(exe),
+      timeoutMs,
+      ...(policy ? { sandboxPolicy: policy } : {}),
+      ...(exec && exec.signal ? { signal: exec.signal } : {}),
+    })
+    const res = await shellResult(ctx, spec)
+    const log = [String(res.stdout?.text ?? ''), String(res.stderr?.text ?? '')].filter(Boolean).join('\n')
+    const result = readOpenProbe(resFile)
+    return { ...result, res, log }
+  } finally {
+    try {
+      rmSync(tmp, { recursive: true, force: true })
+    } catch {
+      /* 临时目录删不掉不影响结论 */
+    }
+  }
+}
 
 
   // ── 工具：台达 DIAScreen .dpa 控件变量地址直改（纯二进制，不启动任何软件）──
@@ -3907,7 +4010,7 @@ system.exit(0)
   // ── 工具：库管理器缺库检查（跑 IDE，解析「不能打开库」）──
   ctx.tools.register({
     name: 'codesys-libs',
-    description: '只读检查工程引用的库能否加载：把工程复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本，抓「不能打开库 #名称（原因）」列表。原工程不交给无头进程，脚本不含保存或写入；此工具只用于读取诊断。',
+    description: '只读检查工程引用的库能否加载：把工程复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本。先看独立打开结果，再看「不能打开库 #名称（原因）」列表；打不开、超时或脚本没走完都报「库检查未完成」，不判通过。原工程不交给无头进程，脚本不含保存或写入；此工具只用于读取诊断。',
     parameters: {
       type: 'object',
       properties: {
@@ -3929,52 +4032,40 @@ system.exit(0)
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     async execute(args, exec) {
-      const { abs, dir, kind } = requireProject(args.file, '用法: codesys-libs{file=<工程.project>}')
+      const { abs, kind } = requireProject(args.file, '用法: codesys-libs{file=<工程.project>}')
       if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
       const exe = findEditor(args.exe)
       if (!exe) return { ok: false, text: '没找到 LeadSys Studio：传 exe 参数或设 LEADSYS_STUDIO_EXE。' }
       const profile = findProfile(exe, args.profile)
       if (!profile) return { ok: false, text: '没认出编辑器 profile：传 profile 参数或设 LEADSYS_PROFILE。' }
-      const tmp = mkdtempSync(join(tmpdir(), 'dsh-libs-'))
+      const timeout = Math.max(30, Math.min(600, Number(args.timeoutSeconds) || 180)) * 1000
       try {
-        const probe = join(tmp, 'probe.project')
-        cpSync(abs, probe)
-        const scriptFile = join(tmp, 'libs.py')
-        writeFileSync(scriptFile, LIBS_SCRIPT(probe), 'utf8')
-        const timeout = Math.max(30, Math.min(600, Number(args.timeoutSeconds) || 180)) * 1000
-        const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
-        const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
-        const spec = ctx.shell.resolve({
-          command: cmd,
-          workdir: dirname(exe),
-          timeoutMs: timeout,
-          ...(policy ? { sandboxPolicy: policy } : {}),
-          ...(exec && exec.signal ? { signal: exec.signal } : {}),
-        })
-        const res = await shellResult(ctx, spec)
-        const errText = String(res.stderr?.text ?? '') + '\n' + String(res.stdout?.text ?? '')
+        const probe = await runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-libs-', scriptName: 'libs.py' })
+        const hay = [probe.failed, probe.failedRepr, probe.log].filter(Boolean).join('\n')
         const missMap = new Map()
         const re = /不能打开库'#([^']+)'\.?\(原因[:：]\s*([^)）]+)[)）]/g
         let m
-        while ((m = re.exec(errText)) !== null) {
+        while ((m = re.exec(hay)) !== null) {
           if (!missMap.has(m[1])) missMap.set(m[1], m[2].trim())
         }
-        if (missMap.size === 0) {
-          return { ok: true, text: `✅ 库全部能加载：${basename(abs)}` }
-        }
         const rows = [...missMap.entries()].map(([lib, why]) => `- ${lib}：${why}`)
-        return {
-          ok: false,
-          text: `❌ ${missMap.size} 个库加载失败（${basename(abs)}）：\n${rows.join('\n')}\n\n处理：缺库就装对应版本的库；不再用的库在库管理器里删掉引用，别留着它让编译一直红。`,
+        if (!probe.opened) {
+          return {
+            ok: false,
+            text: `❌ 库检查未完成：打不开工程（${basename(abs)}）\n${describeOpenProbe(probe, probe.res)}`
+              + (rows.length ? `\n缺失库：\n${rows.join('\n')}` : '')
+              + '\n处理：打开失败就不判定库是否齐全；先按原因修好打开，再重查。',
+          }
         }
+        if (missMap.size > 0) {
+          return {
+            ok: false,
+            text: `❌ ${missMap.size} 个库加载失败（${basename(abs)}）：\n${rows.join('\n')}\n\n处理：缺库就装对应版本的库；不再用的库在库管理器里删掉引用，别留着它让编译一直红。`,
+          }
+        }
+        return { ok: true, text: `✅ 库全部能加载（打开通过）：${basename(abs)}` }
       } catch (error) {
         return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
-      } finally {
-        try {
-          rmSync(tmp, { recursive: true, force: true })
-        } catch {
-          /* 临时目录删不掉不影响结论 */
-        }
       }
     },
   })
@@ -3982,7 +4073,7 @@ system.exit(0)
   // ── 工具：用软件自己验证能不能打开 ──
   ctx.tools.register({
     name: 'codesys-open-check',
-    description: '软件实开检查（可打开标记）：复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本。真实打开成功时返回 openable=true 并按文件内容哈希写通过标记，check_edit.py 的 openable 项才判过；打不开返回 openable=false、软件原始错误并撤掉同内容标记，须先查因修复再重检。脚本不含保存，原路径工程不交给无头进程。',
+    description: '软件实开检查（可打开标记）：复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本。真实打开成功时返回 openable=true 并按文件内容哈希写通过标记，check_edit.py 的 openable 项才判过；打不开返回 openable=false、失败原文与原因分类，脚本没走完时报最后阶段与编辑器输出，并撤掉同内容标记，须先查因修复再重检。脚本不含保存，原路径工程不交给无头进程。',
     parameters: {
       type: 'object',
       properties: {
@@ -4025,51 +4116,204 @@ system.exit(0)
           text: `没认出编辑器 profile：传 profile 参数，或设环境变量 LEADSYS_PROFILE（在 ${join(dirname(exe), '..', 'Profiles')} 里找 .profile 文件的文件名）。`,
         }
       }
-      const tmp = mkdtempSync(join(tmpdir(), 'dsh-open-check-'))
+      const timeout = Math.max(30, Math.min(900, Number(args.timeoutSeconds) || 240)) * 1000
       try {
-        const probe = join(tmp, 'probe.project')
-        cpSync(abs, probe)
-        const resFile = join(tmp, 'result.txt')
-        const scriptFile = join(tmp, 'open_check.py')
-        writeFileSync(scriptFile, OPEN_SCRIPT(probe, resFile), 'utf8')
-        const timeout = Math.max(30, Math.min(900, Number(args.timeoutSeconds) || 240)) * 1000
-        // --noUI 下编辑器要求 profile 与脚本路径带着引号传进去；PowerShell 直接 & 调用会把内层引号吃掉，
-        // 用 Start-Process -ArgumentList 才留得住。
-        const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
-        const policy = ctx.sandboxPolicy && exec && exec.agent
-          ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
-          : undefined
-        const spec = ctx.shell.resolve({
-          command: cmd,
-          workdir: dirname(exe),
-          timeoutMs: timeout,
-          ...(policy ? { sandboxPolicy: policy } : {}),
-          ...(exec && exec.signal ? { signal: exec.signal } : {}),
-        })
-        const res = await shellResult(ctx, spec)
-        const raw = existsSync(resFile) ? readFileSync(resFile, 'utf8').trim() : ''
-        const lines = raw.split(/\r?\n/).filter(Boolean)
-        const opened = lines.includes('OPENED')
-        const failed = lines.find(l => l.startsWith('FAILED'))
-        if (opened && !failed) {
+        const probe = await runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-open-check-', scriptName: 'open_check.py' })
+        if (probe.opened) {
           writeOpenMarker(abs, true)
           return { ok: true, openable: true, text: `✅ 软件自己打开通过：${basename(abs)}\n标记：openable=true（已按当前文件内容登记，check_edit.py 的 openable 项可判过）` }
         }
         writeOpenMarker(abs, false)
-        const detail = failed
-          ? failed.replace(/^FAILED\s*::\s*/, '')
-          : `没有拿到打开结果（编辑器退出码 ${res.exitCode}${res.timedOut ? '，超时' : ''}）；可能是 profile 不对或被弹窗挡住。`
-        return { ok: false, openable: false, text: `❌ 软件打不开：${basename(abs)}\n${detail}\n标记：openable=false（同内容旧标记已撤；先查因修复，再重新做本检查）` }
+        return {
+          ok: false,
+          openable: false,
+          text: `❌ 软件打不开：${basename(abs)}\n${describeOpenProbe(probe, probe.res)}\n标记：openable=false（同内容旧标记已撤；先查因修复，再重新做本检查）`,
+        }
       } catch (error) {
         try { writeOpenMarker(abs, false) } catch { /* 保留原始异常 */ }
         return { ok: false, openable: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
-      } finally {
+      }
+    },
+  })
+
+  // ── 工具：四款 PLC 软件实开检查（隐藏窗口：台达/西门子/欧姆龙；雷赛走无界面）──
+  ctx.tools.register({
+    name: 'plc-hidden-open',
+    description: 'PLC 工程软件实开验证（隐藏窗口/无界面）：把工程复制到临时目录，在独立 Win32 隐藏桌面启动软件打开副本——台达 .dvp→WPLSoft、西门子 .smart→STEP 7-Micro/WIN SMART、欧姆龙 .cxp/.cxt→CX-Programmer，窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；雷赛 .project→LeadSys Studio --noUI 无界面打开。返回是否打开通过、主窗口标题、错误弹窗与窗口截图路径（供 AI 核对界面/梯形图）；只读临时副本，不改原件。AI 做改后软件实开验证时用本工具，不要用可见窗口启动软件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '要验证的 PLC 工程：.dvp / .smart / .cxp / .cxt / .project。' },
+        exe: { type: 'string', description: '可选：软件可执行文件路径；默认从环境变量、文件关联与本机常见安装位置查找。' },
+        profile: { type: 'string', description: '可选：仅雷赛 .project 用，LeadSys 的 profile 名。' },
+        timeoutSeconds: { type: 'number', description: '可选：等待打开的超时秒数；默认 45（.project 默认 240）。' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const input = String(args.file ?? '').trim()
+      if (!input) throw new Error('参数 file 不能为空')
+      const abs = resolve(input)
+      if (!existsSync(abs)) throw new Error(`文件不存在: ${input}`)
+      const lower = abs.toLowerCase()
+      if (lower.endsWith('.project')) {
+        const exe = findEditor(args.exe)
+        if (!exe) return { ok: false, text: '没找到 LeadSys Studio：给它传 exe 参数，或设环境变量 LEADSYS_STUDIO_EXE。' }
+        const profile = findProfile(exe, args.profile)
+        if (!profile) return { ok: false, text: `没认出编辑器 profile：传 profile 参数，或设环境变量 LEADSYS_PROFILE（在 ${join(dirname(exe), '..', 'Profiles')} 里找 .profile 文件的文件名）。` }
+        const timeout = Math.max(30, Math.min(900, Number(args.timeoutSeconds) || 240)) * 1000
         try {
-          rmSync(tmp, { recursive: true, force: true })
-        } catch {
-          /* 临时目录删不掉不影响结论 */
+          const probe = await runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-plc-hidden-open-', scriptName: 'open_check.py' })
+          if (probe.opened) {
+            writeOpenMarker(abs, true)
+            return { ok: true, text: `✅ 隐藏窗口实开通过：${basename(abs)}（LeadSys Studio）\n方式：LeadSys Studio --noUI 无界面打开临时副本，不创建可见窗口\n标记：openable=true` }
+          }
+          writeOpenMarker(abs, false)
+          return { ok: false, text: `❌ 隐藏窗口实开未通过：${basename(abs)}（LeadSys Studio）\n${describeOpenProbe(probe, probe.res)}\n标记：openable=false` }
+        } catch (error) {
+          try { writeOpenMarker(abs, false) } catch { /* 保留原始异常 */ }
+          return { ok: false, text: (error instanceof Error ? error.message : String(error)) }
         }
       }
+      if (!/\.(dvp|smart|cxp|cxt)$/i.test(abs)) {
+        throw new Error('只支持 .dvp / .smart / .cxp / .cxt / .project')
+      }
+      const kind = lower.endsWith('.dvp') ? 'dvp' : lower.endsWith('.smart') ? 'smart' : 'omron'
+      const timeout = Math.max(10, Math.min(300, Number(args.timeoutSeconds) || 45))
+      const argv = ['--kind', kind, '--file', abs]
+      if (typeof args.exe === 'string' && args.exe.trim()) argv.push('--exe', args.exe.trim())
+      argv.push('--timeout', String(timeout))
+      let r
+      try {
+        r = await runPy(ctx, 'hidden_open.py', argv, dirname(abs), exec && exec.signal, exec, OPEN_CHECK_TOOLS_DIR)
+      } catch (error) {
+        return { ok: false, text: '隐藏实开脚本未运行：' + (error instanceof Error ? error.message : String(error)) }
+      }
+      if (!r.ok) return { ok: false, text: '❌ 隐藏窗口实开脚本失败：' + r.text }
+      const raw = String(r.text || '').trim().split(/\r?\n/).filter(Boolean).pop() || ''
+      let data
+      try {
+        data = JSON.parse(raw)
+      } catch {
+        return { ok: false, text: '隐藏实开结果不是可解析的 JSON：\n' + raw.slice(0, 2000) }
+      }
+      const lines = []
+      if (data.ok) {
+        lines.push(`✅ 隐藏窗口实开通过：${basename(abs)}（${data.software}）`)
+        lines.push('方式：独立隐藏桌面，不抢焦点、不打断当前操作，软件窗口没有出现在用户桌面')
+        if (data.mainWindow && data.mainWindow.title) lines.push(`主窗口：${data.mainWindow.title}`)
+      } else {
+        lines.push(`❌ 隐藏窗口实开未通过：${basename(abs)}（${data.software}）`)
+        lines.push(`原因：${data.reason || '未知'}`)
+      }
+      if (Array.isArray(data.errors) && data.errors.length > 0) {
+        lines.push('错误窗口：')
+        for (const e of data.errors) {
+          lines.push(`- ${e.title}${e.text ? '：' + String(e.text).replace(/\s+/g, ' ').slice(0, 300) : ''}`)
+        }
+      }
+      const shots = Array.isArray(data.screenshots) ? data.screenshots : []
+      if (shots.length) {
+        lines.push('窗口截图（临时目录，核对后删）：')
+        for (const s of shots) lines.push(`- ${s.title}：${s.file}`)
+      } else {
+        lines.push('窗口截图：未生成')
+      }
+      if (data.elapsedSeconds !== undefined) lines.push(`耗时：${data.elapsedSeconds} 秒`)
+      return { ok: Boolean(data.ok), text: lines.join('\n') }
+    },
+  })
+
+  // ── 工具：触摸屏软件实开检查（隐藏窗口）──
+  ctx.tools.register({
+    name: 'hmi-hidden-open',
+    description: '触摸屏工程软件实开验证（隐藏窗口）：把工程或工程目录复制到临时目录，在独立 Win32 隐藏桌面启动对应组态软件打开临时副本——WinCC flexible SMART(.hmismart)、FStudio(.fsprj)、EasyBuilder Pro(.emtp)、NB-Designer(.nbp)、McgsPro/LSTP(.mcp/.mcgs)、DIAScreen(.dpa)，窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；返回是否打开通过、主窗口标题、错误窗口与截图路径。只读临时副本，不改原件；找不到软件或需要管理员权限（UAC）时如实报未通过，不冒充通过。AI 做改后触摸屏软件实开验证时用本工具，不要用可见窗口启动软件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '要验证的触摸屏工程：.hmismart / .fsprj / .emtp / .nbp / .mcp / .mcgs / .dpa。' },
+        exe: { type: 'string', description: '可选：组态软件可执行文件路径；默认从环境变量、文件关联与本机常见安装位置查找。' },
+        timeoutSeconds: { type: 'number', description: '可选：等待打开的超时秒数，默认 60。' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        required: ['ok', 'text'],
+        additionalProperties: false,
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const input = String(args.file ?? '').trim()
+      if (!input) throw new Error('参数 file 不能为空')
+      const abs = resolve(input)
+      if (!existsSync(abs)) throw new Error(`文件不存在: ${input}`)
+      const lower = abs.toLowerCase()
+      const kind = lower.endsWith('.hmismart') ? 'hmismart'
+        : lower.endsWith('.fsprj') ? 'fstudio'
+          : lower.endsWith('.emtp') ? 'ebpro'
+            : lower.endsWith('.nbp') ? 'nb'
+              : (lower.endsWith('.mcp') || lower.endsWith('.mcgs')) ? 'mcgs'
+                : lower.endsWith('.dpa') ? 'diascreen' : ''
+      if (!kind) {
+        throw new Error('只支持触摸屏工程 .hmismart / .fsprj / .emtp / .nbp / .mcp / .mcgs / .dpa；.exob 是编译产物，不能实开')
+      }
+      const timeout = Math.max(10, Math.min(300, Number(args.timeoutSeconds) || 60))
+      const argv = ['--kind', kind, '--file', abs]
+      if (typeof args.exe === 'string' && args.exe.trim()) argv.push('--exe', args.exe.trim())
+      argv.push('--timeout', String(timeout))
+      let r
+      try {
+        r = await runPy(ctx, 'hmi_hidden_open.py', argv, dirname(abs), exec && exec.signal, exec, OPEN_CHECK_TOOLS_DIR)
+      } catch (error) {
+        return { ok: false, text: '隐藏实开脚本未运行：' + (error instanceof Error ? error.message : String(error)) }
+      }
+      if (!r.ok) return { ok: false, text: '❌ 隐藏窗口实开脚本失败：' + r.text }
+      const raw = String(r.text || '').trim().split(/\r?\n/).filter(Boolean).pop() || ''
+      let data
+      try {
+        data = JSON.parse(raw)
+      } catch {
+        return { ok: false, text: '隐藏实开结果不是可解析的 JSON：\n' + raw.slice(0, 2000) }
+      }
+      const lines = []
+      if (data.ok) {
+        lines.push(`✅ 隐藏窗口实开通过：${basename(abs)}（${data.software}）`)
+        lines.push('方式：独立隐藏桌面，不抢焦点、不打断当前操作，软件窗口没有出现在用户桌面')
+        if (data.mainWindow && data.mainWindow.title) lines.push(`主窗口：${data.mainWindow.title}`)
+      } else {
+        lines.push(`❌ 隐藏窗口实开未通过：${basename(abs)}（${data.software}）`)
+        lines.push(`原因：${data.reason || '未知'}`)
+      }
+      if (Array.isArray(data.errors) && data.errors.length > 0) {
+        lines.push('错误窗口：')
+        for (const e of data.errors) {
+          lines.push(`- ${e.title}${e.text ? '：' + String(e.text).replace(/\s+/g, ' ').slice(0, 300) : ''}`)
+        }
+      }
+      const shots = Array.isArray(data.screenshots) ? data.screenshots : []
+      if (shots.length) {
+        lines.push('窗口截图（临时目录，核对后删）：')
+        for (const s of shots) lines.push(`- ${s.title}：${s.file}`)
+      } else {
+        lines.push('窗口截图：未生成')
+      }
+      if (data.elapsedSeconds !== undefined) lines.push(`耗时：${data.elapsedSeconds} 秒`)
+      return { ok: Boolean(data.ok), text: lines.join('\n') }
     },
   })
 
@@ -4109,7 +4353,7 @@ system.exit(0)
       const f = join(tmp, 'changes.json')
       writeFileSync(f, JSON.stringify(args.changes), 'utf8')
       const r = await runPy(ctx, 'dvp_edit.py', ['patch', abs, '--changes-json', f, '--output', out], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
-      return { ok: r.ok, text: r.text + (r.ok ? '\n仅精确等长记录替换；改后是否保持逻辑/可编译需 WPLSoft 实开确认。' : '') }
+      return { ok: r.ok, text: r.text + (r.ok ? '\n仅精确等长记录替换；改后软件实开验证用 plc-hidden-open（隐藏窗口），可编译性以软件为准。' : '') }
     } finally {
       try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
     }
@@ -4117,7 +4361,7 @@ system.exit(0)
 
   ctx.tools.register({
     name: 'dvp-edit',
-    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；check 对照基线做静态结构检查与差异汇总。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行，实开由人确认。',
+    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；check 对照基线做静态结构检查与差异汇总。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
     parameters: {
       type: 'object',
       properties: {

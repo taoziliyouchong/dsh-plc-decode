@@ -88,7 +88,8 @@ def convert(src, dst):
     if os.path.exists(dst):
         os.remove(dst)
     out = subprocess.run([node, cli, "convert", "--input", src, "--output", dst],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         creationflags=(0x08000000 if os.name == "nt" else 0))
     if out.returncode != 0 or not os.path.exists(dst):
         raise SystemExit(f"转换失败（{os.path.basename(src)} -> {os.path.basename(dst)}）:\n{out.stdout}\n{out.stderr}")
     return dst
@@ -517,7 +518,8 @@ def _write_xls_via_com(src, old_rows, rows, path, sheet_name="Sheet1"):
         fh.write(_COM_SCRIPT)
     out = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
                           "-Xls", path, "-Plan", plan_path],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         creationflags=(0x08000000 if os.name == "nt" else 0))
     if out.returncode != 0:
         raise RuntimeError((out.stderr or out.stdout or "COM 写表失败").strip()[:400])
     return path

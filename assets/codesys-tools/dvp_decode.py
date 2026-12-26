@@ -138,6 +138,7 @@ def decode_compact(rec):
         return None
     # 0x19+0x05 按登记的 M 触点处理；行号索引前缀是 ROWIDX_PREFIX。
     # 触点前缀高 4 位定是否取反：0x1x 常开族、0x2x 取反族、0x3x 输出族。
+    t = COMPACT_TYPES[rec[1]]
     hi = rec[0] & 0xF0
     flip = {("AND", "ANI"), ("LD", "LDI"), ("ANDP", "ANDF"), ("ANDF", "ANDP")}
     if hi == 0x20:

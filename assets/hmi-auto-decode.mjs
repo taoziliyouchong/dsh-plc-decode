@@ -69,7 +69,7 @@ function detect(p) {
 }
 
 function run(cmd, argv, label) {
-  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 1800000, maxBuffer: 64 * 1024 * 1024 })
+  const r = spawnSync(cmd, argv, { encoding: 'utf8', timeout: 1800000, maxBuffer: 64 * 1024 * 1024, windowsHide: true })
   const out = `${r.stdout || ''}${r.stderr || ''}`.trim()
   if (r.status !== 0) {
     throw new Error(`${label} 退出码 ${r.status}\n${out || '(无输出)'}`)

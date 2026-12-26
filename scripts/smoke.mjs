@@ -14,9 +14,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { apply, inject, name as pluginName } from '../index.js'
+// 打开探测的样例会写 openable 标记：把标记目录指到临时目录，别碰真实 DSH_HOME。
+process.env.DSH_OPENCHECK_DIR = join(tmpdir(), 'plc-decode-smoke-opencheck')
+const { apply, inject, name: pluginName } = await import('../index.js')
 
-const EXPECTED_TOOLS = 34
+const EXPECTED_TOOLS = 37
 const EXPECTED_COMMANDS = 23
 
 let failed = 0
@@ -121,8 +123,8 @@ function checkRegistrations() {
     const schema = tool.parameters
     if (!schema || schema.type !== 'object' || typeof schema.properties !== 'object') fail(`工具 ${toolName} 参数 schema 不合法`)
   }
-  // 改程序六个工具必须全在：规范搬了、工具没注册等于白搬。
-  const EDIT_TOOLS = ['codesys-edit-check', 'codesys-libs', 'codesys-open-check', 'dpa-edit', 'dvp-edit', 'smart-edit']
+  // 改程序与实开验证工具必须全在：规范搬了、工具没注册等于白搬。
+  const EDIT_TOOLS = ['codesys-edit-check', 'codesys-libs', 'codesys-open-check', 'plc-hidden-open', 'hmi-hidden-open', 'dpa-edit', 'dvp-edit', 'smart-edit']
   for (const name of EDIT_TOOLS) {
     if (!tools.has(name)) fail(`缺改程序工具 ${name}`)
   }
@@ -133,6 +135,15 @@ function checkRegistrations() {
   const nativeMod = join(pkgRoot, 'assets', 'smart-native-lad.mjs')
   if (!existsSync(nativeMod)) fail('缺 assets/smart-native-lad.mjs')
   else pass('assets/smart-native-lad.mjs 存在')
+  const hiddenOpen = join(pkgRoot, 'assets', 'open-check', 'hidden_open.py')
+  if (!existsSync(hiddenOpen)) fail('缺 assets/open-check/hidden_open.py')
+  else pass('assets/open-check/hidden_open.py 存在')
+  const hmiHiddenOpen = join(pkgRoot, 'assets', 'open-check', 'hmi_hidden_open.py')
+  if (!existsSync(hmiHiddenOpen)) fail('缺 assets/open-check/hmi_hidden_open.py')
+  else pass('assets/open-check/hmi_hidden_open.py 存在')
+  const hiddenWorkflow = join(pkgRoot, 'assets', 'hidden-open-workflow.md')
+  if (!existsSync(hiddenWorkflow)) fail('缺 assets/hidden-open-workflow.md')
+  else pass('assets/hidden-open-workflow.md 存在')
   if (!String(tools.get('smart-lad')?.description || '').includes('原生 LAD')) fail('smart-lad 描述未切到原生 LAD 口径')
   else pass('smart-lad 描述为原生 LAD 口径')
 
@@ -146,6 +157,17 @@ function checkRegistrations() {
   for (const name of HMI_EDIT_TOOLS) {
     if (!tools.has(name)) fail(`缺 HMI 文本修改工具 ${name}`)
   }
+  if (!tools.has('hmi-autoresize')) fail('缺 hmi-autoresize 工具')
+  else pass('hmi-autoresize 工具存在')
+  const autoresizePs1 = join(pkgRoot, 'assets', 'hmi-autoresize', 'wincc-autoresize.ps1')
+  if (!existsSync(autoresizePs1)) fail('缺 assets/hmi-autoresize/wincc-autoresize.ps1')
+  else pass('assets/hmi-autoresize/wincc-autoresize.ps1 存在')
+  const autoresizeExe = join(pkgRoot, 'assets', 'hmi-autoresize', 'bin', 'wincc-autoresize.exe')
+  if (!existsSync(autoresizeExe)) fail('缺 assets/hmi-autoresize/bin/wincc-autoresize.exe')
+  else pass('assets/hmi-autoresize/bin/wincc-autoresize.exe 存在')
+  const autoresizeSkill = join(pkgRoot, 'assets', 'hmi-autoresize-workflow.md')
+  if (!existsSync(autoresizeSkill)) fail('缺 assets/hmi-autoresize-workflow.md')
+  else pass('assets/hmi-autoresize-workflow.md 存在')
   // 欧姆龙解码模块必须可加载
   for (const rel of ['assets/omron/cxp-codec.mjs', 'assets/omron/cxt-parser.mjs', 'assets/omron/instruction-ref.mjs', 'assets/omron/omron-decode.mjs']) {
     if (!existsSync(join(dirname(fileURLToPath(import.meta.url)), '..', rel))) fail(`缺欧姆龙模块 ${rel}`)
@@ -173,6 +195,62 @@ async function checkBadFile() {
     if (/不是可识别的 PLC 工程文件/.test(String(error.message))) pass('坏文件报错路径')
     else fail(`坏文件报错内容异常：${error.message}`)
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * 打开探测的结果路径：用假编辑器（不真起软件）写各种结果文件，
+ * 核对 open-check 与 codesys-libs 在失败、脚本中途退出、打开通过三种情形下都报对。
+ */
+async function checkOpenProbe() {
+  const dir = mkdtempSync(join(tmpdir(), 'plc-probe-smoke-'))
+  const fakeProject = join(dir, 'fake.project')
+  writeFileSync(fakeProject, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0, 0, 0]))
+  const fakeExe = join(dir, 'LeadSys Studio.exe')
+  writeFileSync(fakeExe, '')
+  const savedExecute = ctx.shell.execute
+  let content = ''
+  let stdout = ''
+  let stderr = ''
+  let exitCode = 0
+  let timedOut = false
+  ctx.shell.execute = async (spec) => {
+    const m = /--runscript="([^"]+)"/.exec(spec.command)
+    const script = m ? readFileSync(m[1], 'utf8') : ''
+    const rm = /RES = r'''([^']+)'''/.exec(script)
+    if (rm) writeFileSync(rm[1], content, 'utf8')
+    return { result: async () => ({ exitCode, timedOut, aborted: false, stdout: { text: stdout }, stderr: { text: stderr } }) }
+  }
+  const args = { file: fakeProject, exe: fakeExe, profile: 'smoke', timeoutSeconds: 30 }
+  try {
+    // 1) 中文异常（缺库）：失败原文要完整读出并归类，libs 不得判通过
+    content = "START\nBEFORE_OPEN\nFAILED :: 库管理器: 不能打开库'#SM3_Basic'.(原因: 库'SM3_Basic, 4.10.0.0' 还没有被安装到系统中)\nDONE\n"
+    const openBad = await tools.get('codesys-open-check').execute(args, {})
+    const libsBad = await tools.get('codesys-libs').execute(args, {})
+    if (openBad.ok !== false || !openBad.text.includes('SM3_Basic') || !openBad.text.includes('分类：库缺失')) fail('缺库样例：open-check 没保留中文原因或分类不对')
+    else pass('缺库样例：open-check 保留失败原文并归类')
+    if (libsBad.ok !== false || libsBad.text.includes('库全部能加载')) fail('缺库样例：codesys-libs 在打开失败时仍判通过')
+    else pass('缺库样例：codesys-libs 不判通过（报库检查未完成）')
+    // 2) 脚本中途退出：没写 OPENED / FAILED，要报脚本未完成并带最后阶段与编辑器输出
+    content = 'START\nBEFORE_OPEN\n'
+    stderr = 'smoke stack trace'
+    exitCode = 7
+    const openMid = await tools.get('codesys-open-check').execute(args, {})
+    if (openMid.ok !== false || !openMid.text.includes('脚本未完成') || !openMid.text.includes('BEFORE_OPEN') || !openMid.text.includes('smoke stack trace')) fail('未完成样例：open-check 没报脚本未完成/阶段/输出')
+    else pass('未完成样例：open-check 报脚本未完成并带阶段与输出')
+    // 3) 打开通过：openable=true，libs 也判通过
+    content = 'START\nBEFORE_OPEN\nOPENED\nAFTER_OPEN\nDONE\n'
+    stderr = ''
+    exitCode = 0
+    const openOk = await tools.get('codesys-open-check').execute(args, {})
+    const libsOk = await tools.get('codesys-libs').execute(args, {})
+    if (openOk.ok !== true || openOk.openable !== true) fail('通过样例：open-check 未返回 openable=true')
+    else pass('通过样例：open-check 返回 openable=true')
+    if (libsOk.ok !== true) fail('通过样例：codesys-libs 未判通过')
+    else pass('通过样例：codesys-libs 判通过')
+  } finally {
+    ctx.shell.execute = savedExecute
     rmSync(dir, { recursive: true, force: true })
   }
 }
@@ -225,6 +303,9 @@ console.log('== 依赖 ==')
 checkPython()
 console.log('== 错误路径 ==')
 await checkBadFile()
+console.log('== 打开探测结果路径 ==')
+await checkOpenProbe()
+rmSync(process.env.DSH_OPENCHECK_DIR, { recursive: true, force: true })
 
 const fileArg = process.argv[2]
 if (fileArg) {

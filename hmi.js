@@ -271,7 +271,7 @@ async function decodeDpa(ctx, file, outDirArg, exec) {
 const SKILLS = [
   {
     name: 'hmi-decode-workflow',
-    description: '触摸屏工程读取工作流：.hmismart 全解（画面/变量/连接）与新旧差异、.dpa 台达 DIAScreen 解码、.srt 项目文本旁路读法。接触摸屏（HMI）工程任务时加载。',
+    description: '触摸屏工程读取工作流：.hmismart 全解（画面/变量/连接）与新旧差异、.dpa 台达 DIAScreen 解码、.srt 项目文本旁路读法；软件实开默认隐藏（hmi-hidden-open）。接触摸屏（HMI）工程任务时加载。',
     file: 'hmi-decode-workflow.md',
   },
 ]

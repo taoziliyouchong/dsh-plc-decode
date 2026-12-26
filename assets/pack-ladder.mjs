@@ -23,7 +23,7 @@ const LAD_BRANCHES = process.env.PACK_LADDER_BRANCHES || path.join(HERE, 'lad-br
 const [smart, outFile, onlyBlock] = process.argv.slice(2)
 if (!smart) { console.error('用法: node pack-ladder.mjs <工程.smart> <输出.txt> [只看某块]'); process.exit(2) }
 
-const raw = execFileSync(process.execPath, [SMART_LAD, smart], { encoding: 'utf8', maxBuffer: 64 << 20 })
+const raw = execFileSync(process.execPath, [SMART_LAD, smart], { encoding: 'utf8', maxBuffer: 64 << 20, windowsHide: true })
 let parseLadText, netToSpec
 try {
   const mod = await import(pathToFileURL(LADDER_ASSET).href)
@@ -63,7 +63,7 @@ async function worker() {
     const f = path.join(dir, `n${seq++}.json`)
     fs.writeFileSync(f, JSON.stringify(jobs[i].spec), 'utf8')
     try {
-      const { stdout } = await pExec(process.execPath, [LAD_BRANCHES, f], { encoding: 'utf8', maxBuffer: 8 << 20 })
+      const { stdout } = await pExec(process.execPath, [LAD_BRANCHES, f], { encoding: 'utf8', maxBuffer: 8 << 20, windowsHide: true })
       results[i] = stdout.replace(/\s+$/, '')
     } catch (e) { results[i] = `（网络 ${jobs[i].spec.title} 渲染失败：${String(e.message).slice(0, 80)}）` }
   }

@@ -50,7 +50,7 @@ if (!fs.existsSync(ps1)) { console.error('插件资源缺失: ' + ps1); process.
 function findShell() {
   const cands = ['powershell.exe', 'pwsh.exe']
   for (const c of cands) {
-    const r = spawnSync(c, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8', timeout: 30000 })
+    const r = spawnSync(c, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8', timeout: 30000, windowsHide: true })
     if (r.status === 0) return c
   }
   return null
@@ -59,7 +59,7 @@ const shell = findShell()
 if (!shell) { console.error('找不到 PowerShell（powershell.exe / pwsh.exe 都不可用），无法附加 LocalDB'); process.exit(3) }
 
 const r = spawnSync(shell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1, '-Source', src, '-Out', outDir],
-  { encoding: 'utf8', timeout: 1800000, maxBuffer: 64 * 1024 * 1024 })
+  { encoding: 'utf8', timeout: 1800000, maxBuffer: 64 * 1024 * 1024, windowsHide: true })
 if (r.status !== 0) {
   console.error((r.stdout || '') + (r.stderr || ''))
   console.error('附加 LocalDB 失败：本机可能没装 SQL Server LocalDB，或数据库版本高于本机引擎。')

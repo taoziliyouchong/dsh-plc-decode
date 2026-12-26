@@ -8,7 +8,7 @@
   check   只读静态复核：基线 vs 改后，检查格式不变量并汇总实际差异。
 
 边界：本工具只改指定文字或等长记录，不负责编译、不判断梯形图语义；
-改后能否被 WPLSoft 打开、编译、运行，必须由人在软件里确认。
+改后能否被 WPLSoft 打开用 plc-hidden-open（隐藏窗口）实开验证；编译、运行由用户确认。
 """
 import argparse
 import hashlib
@@ -243,7 +243,7 @@ def set_comments(src, out, updates):
     Path(out).write_bytes(new_data)
     print("输出:", out, "长度:", len(new_data), "SHA256:", sha(new_data))
     print("批注新增 %d 条，改写 %d 条，删除 %d 条；程序区/头部/尾部逐字节未动。" % (added, changed, removed))
-    print("提示：批注能否在 WPLSoft 显示、保存后保留，需要实开确认。")
+    print("提示：批注能否在 WPLSoft 显示、保存后保留，需要用 plc-hidden-open 实开验证。")
 
 
 def patch_records(src, out, changes):
@@ -291,7 +291,7 @@ def patch_records(src, out, changes):
     print("输出:", out, "长度:", len(new_data), "SHA256:", sha(new_data))
     for old, new in mp.items():
         print("  %s -> %s：命中%d条" % (old.hex(), new.hex(), hits[old]))
-    print("只改了程序格子内指定的等长记录；是否保持逻辑/可编译需 WPLSoft 实开确认。")
+    print("只改了程序格子内指定的等长记录；是否保持逻辑/可编译以 WPLSoft 实开或编译为准。")
 
 
 def _diff_spans(a, b, limit=12):
