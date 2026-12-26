@@ -22,7 +22,7 @@
 
 ## 体检工具
 
-`assets/codesys-tools/check_edit.py` —— 检查项按函数注册，内置若干项；退出码 0／1。
+`assets/codesys-tools/check_edit.py` —— 检查项按函数注册，内置若干项；退出码 0／1。带 `--baseline` 时同一套检查再跑一遍基线做差集：输出「本次新增不过项」与「基线已有提示」两个清单及数量；新增为 0 且 `openable` 通过时退出码 0，`openable` 未通过单列仍算失败。
 
 ```
 python check_edit.py 改后.project --orig 原件.project

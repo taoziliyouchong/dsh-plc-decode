@@ -31,6 +31,8 @@ import re
 import shutil
 import struct
 import sys
+import atexit
+import tempfile
 import zipfile
 try:
     import codesys_semantic
@@ -323,16 +325,24 @@ def all_refs(payload, limit):
 
 def extract(project_path, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    extract_dir = os.path.join(out_dir, "extracted")
-    # 重解前先清空：工程删过对象后，旧对象的 .object/.meta 会留在缓存里，
-    # 索引与 pous 会按缓存里的文件算、比实际多。缓存是导出件，重建没有代价。
-    if os.path.isdir(extract_dir):
-        shutil.rmtree(extract_dir)
-    os.makedirs(extract_dir, exist_ok=True)
+    # 解包件是中间文件：旧版留在归档里的 extracted/ 重解时清掉，新版放 _中间文件（无该配置时系统临时目录）并在结束时删除。
+    legacy_dir = os.path.join(out_dir, "extracted")
+    if os.path.isdir(legacy_dir):
+        shutil.rmtree(legacy_dir, ignore_errors=True)
+    mid = os.environ.get("PLCDECODE_MIDDLE_DIR")
+    if mid:
+        try:
+            os.makedirs(mid, exist_ok=True)
+        except OSError:
+            mid = None
+    try:
+        extract_dir = tempfile.mkdtemp(prefix="plc-read-", dir=mid if mid else None)
+    except OSError:
+        extract_dir = tempfile.mkdtemp(prefix="plc-read-")
+    atexit.register(shutil.rmtree, extract_dir, True)
 
     # 解包时把每个条目留在内存：后面 meta / object 解析直接从 cache 取，
-    # 省掉每个对象再开一次磁盘（91 对象 × 2 类文件）。extracted/ 照旧落盘——
-    # 它是 diff 工具的输入，不是可丢的中间件。
+    # 省掉每个对象再开一次磁盘（91 对象 × 2 类文件）。解包件只作解析过程用，结束即删。
     cache = {}
     made_dirs = set()
     with zipfile.ZipFile(project_path) as z:
@@ -351,7 +361,7 @@ def extract(project_path, out_dir):
             with open(dest, "wb") as f:
                 f.write(data)
             cache[parts[-1]] = data
-    print(f"[1] 解包完成: {extract_dir}")
+    print("[1] 解包完成（临时目录，用完即删）")
 
     strings = load_strings(cache["__shared_data_storage_string_table__.auxiliary"])
     with open(os.path.join(out_dir, "全部字符串.txt"), "w", encoding="utf-8") as f:
@@ -604,13 +614,24 @@ def extract(project_path, out_dir):
 
     print(f"[3] 导出 {len(objs)} 个对象完成 → {out_dir}")
     print(f"    对象表: 对象表.md, 报告: 工程内容报告.md, 全部字符串: 全部字符串.txt")
+    shutil.rmtree(extract_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit(1)
-    proj = sys.argv[1]
-    outd = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
-        os.path.dirname(os.path.abspath(proj)), "工程导出")
-    extract(proj, outd)
+    import argparse
+
+    ap = argparse.ArgumentParser(description="读取 CoDeSys V3.5 / LeadSysStudio 工程文件 (.project) 的内容")
+    ap.add_argument("project", help="工程文件 .project")
+    ap.add_argument("legacy_out", nargs="?", default=None, help="旧用法的输出目录（位置参数），与 -o 二选一")
+    ap.add_argument("-o", "--out", default=None, help="输出目录；缺省写到工程旁边的 工程导出/")
+    a = ap.parse_args()
+    if a.out and a.legacy_out:
+        raise SystemExit("输出目录二选一：-o/--out 或旧的位置参数，不要同时给")
+    outd = a.out or a.legacy_out or os.path.join(
+        os.path.dirname(os.path.abspath(a.project)), "工程导出")
+    if a.out:
+        try:
+            os.makedirs(outd, exist_ok=True)
+        except OSError as e:
+            raise SystemExit("输出目录创建失败：%s（%s）" % (outd, e))
+    extract(a.project, outd)

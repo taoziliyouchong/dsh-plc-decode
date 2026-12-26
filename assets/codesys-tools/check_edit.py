@@ -1427,15 +1427,77 @@ def main():
 
     ctx = Ctx(a.proj, load(a.proj), a.orig, a.baseline)
     ctx.decoded = a.decoded
+    per_check = []
     for cid, desc, fn in CHECKS:
         if only is not None and cid not in only:
             continue
         if cid in skip:
             continue
+        before = len(fails)
         fn(ctx, fails, notes)
+        per_check.append((cid, fails[before:]))
 
     for n in notes:
         print('  ' + n)
+
+    # 带 --baseline 时按对象与提示文本做差集：同一套检查再跑一遍基线，分出「本次新增」与「基线已有」。
+    diffed = False
+    if a.baseline and fails:
+        try:
+            base_ctx = Ctx(a.baseline, load(a.baseline), a.orig, a.baseline)
+            base_fails = []
+            for cid, desc, fn in CHECKS:
+                if only is not None and cid not in only:
+                    continue
+                if cid in skip or cid in ('openable', 'semantic'):
+                    continue
+                fn(base_ctx, base_fails, [])
+            base_count = {}
+            for f in base_fails:
+                base_count[f] = base_count.get(f, 0) + 1
+            old_fails, new_fails = [], []
+            for cid, fs in per_check:
+                if cid == 'openable':
+                    continue
+                for f in fs:
+                    if base_count.get(f, 0) > 0:
+                        base_count[f] -= 1
+                        old_fails.append((cid, f))
+                    else:
+                        new_fails.append((cid, f))
+            openable_fails = [f for cid, fs in per_check if cid == 'openable' for f in fs]
+            print('基线对比（%s）：本次新增不过 %d 项；基线已有 %d 项'
+                  % (os.path.basename(a.baseline), len(new_fails), len(base_fails)))
+            if old_fails:
+                groups = {}
+                for cid, f in old_fails:
+                    groups.setdefault(cid, []).append(f)
+                print('基线已有提示（不计本次失败，按检查项归并）：')
+                for cid, desc, fn in CHECKS:
+                    if cid not in groups:
+                        continue
+                    items = groups[cid]
+                    sample = items[0] if len(items[0]) <= 80 else items[0][:80] + '…'
+                    print('   - %s：%d 项（如 %s）' % (cid, len(items), sample))
+            if new_fails:
+                print('❌ 本次新增不过 %d 项：' % len(new_fails))
+                for cid, f in new_fails[:40]:
+                    print('   - [%s] %s' % (cid, f))
+                if len(new_fails) > 40:
+                    print('   …还有 %d 项' % (len(new_fails) - 40))
+            if openable_fails:
+                print('❌ openable 未通过 %d 项：' % len(openable_fails))
+                for f in openable_fails[:10]:
+                    print('   - ' + f)
+            diffed = True
+            if not new_fails and not openable_fails:
+                print('✅ 本次改动未新增不过项' + ('' if openable_fails else '，openable 已通过'))
+                return 0
+            return 1
+        except Exception as ex:
+            print('  note 基线复跑失败，未做新增/已有差集：%s: %s' % (type(ex).__name__, ex))
+    if diffed:
+        return 1
     if not fails:
         print('✅ 全部通过')
         return 0

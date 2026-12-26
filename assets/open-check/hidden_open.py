@@ -398,7 +398,8 @@ def main():
         res['reason'] = '%s 已在运行；为避免把窗口带到用户桌面，先关闭它再做隐藏检查' % spec['label']
         print(json.dumps(res, ensure_ascii=False))
         return
-    base = os.path.join(tempfile.gettempdir(), 'dsh-plc-hidden-open')
+    mid = os.environ.get('PLCDECODE_MIDDLE_DIR')
+    base = os.path.join(mid, 'plc-hidden-open') if mid else os.path.join(tempfile.gettempdir(), 'dsh-plc-hidden-open')
     cleanup_old(base)
     shot_dir = os.path.join(base, '%s-%s-%d' % (kind, time.strftime('%Y%m%d-%H%M%S'), os.getpid()))
     os.makedirs(shot_dir, exist_ok=True)

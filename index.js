@@ -25,6 +25,7 @@ import { inflateSync } from 'node:zlib'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { execFileSync } from 'node:child_process'
 import z from '@deepseek-ai/schemastery'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
 import { writeSmartPack, writeSourcePack } from './assets/decode-pack.mjs'
@@ -94,6 +95,12 @@ export const Config = z.object({
     .description('解码产物归档根目录。相对路径按当前会话工作区解析，绝对路径原样使用。默认「解码归档」。'),
   ladder: z.boolean().default(false)
     .description('是否启用梯形图渲染（默认关闭）。开启后可用 ladder-auto / ladder-dvp / ladder-from-stl / ladder-render；也可用 /ladder on 随时切换。'),
+  python: z.string().default('')
+    .description('可选：Python 解释器路径（python.exe）。不填时依次尝试环境变量 PLCDECODE_PYTHON／DSH_PYTHON、DSH 内置运行时、py -3、PATH 中的 python。'),
+  leadsysExe: z.string().default('')
+    .description('可选：LeadSys Studio 可执行文件路径。不填时依次尝试环境变量 LEADSYS_STUDIO_EXE、注册表卸载项的 InstallLocation、App Paths／文件关联、Program Files 默认位置。'),
+  leadsysProfile: z.string().default('')
+    .description('可选：LeadSys Studio profile 名。不填时依次尝试环境变量 LEADSYS_PROFILE、安装目录 Profiles 下第一份 .profile。'),
 })
 
 /** 生效中的归档根目录；apply 时由 config.archiveDir 覆盖，未配置即默认值（与旧版行为一致）。 */
@@ -104,7 +111,98 @@ function archiveRootPath(base) {
   return isAbsolute(ARCHIVE_ROOT) ? ARCHIVE_ROOT : join(base || process.cwd(), ARCHIVE_ROOT)
 }
 
-const PY = 'python'
+/** ── Python 解释器发现 ──
+ *  顺序：插件配置 python／环境变量 PLCDECODE_PYTHON、DSH_PYTHON → DSH 内置运行时 → py -3 → PATH 的 python。
+ *  每个候选先用 -c 自检：退出码非 0 或落在 WindowsApps 占位目录都拒绝；结果按会话缓存。 */
+let CONFIG_PYTHON = ''
+let CONFIG_LEADSYS_EXE = ''
+let CONFIG_LEADSYS_PROFILE = ''
+const PY_CACHE = new Map()
+
+function pythonCandidates() {
+  const list = []
+  const seen = new Set()
+  const add = (inv, exe, source, explicit) => {
+    const key = inv.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    list.push({ inv, exe, source, explicit })
+  }
+  if (CONFIG_PYTHON) add(psq(CONFIG_PYTHON), CONFIG_PYTHON, '插件配置 python', true)
+  for (const k of ['PLCDECODE_PYTHON', 'DSH_PYTHON']) {
+    const v = String(process.env[k] ?? '').trim()
+    if (v) add(psq(v), v, `环境变量 ${k}`, true)
+  }
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const rtRoot = join(dshHome, 'dsh-runtimes')
+  let rtDirs = []
+  try {
+    rtDirs = readdirSync(rtRoot, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name)
+  } catch { /* 没有运行时目录 */ }
+  rtDirs.sort((a, b) => (a === 'dsh-primary-runtime' ? -1 : b === 'dsh-primary-runtime' ? 1 : a.localeCompare(b)))
+  for (const d of rtDirs) {
+    const exe = join(rtRoot, d, 'dependencies', 'python', 'python.exe')
+    if (existsSync(exe)) add(psq(exe), exe, 'DSH 内置运行时', false)
+  }
+  add('py -3', 'py -3', 'py 启动器', false)
+  add('python', 'python', 'PATH 中的 python', false)
+  return list
+}
+
+/** 自检一个候选解释器：能启动、退出码 0，且真实路径不是 WindowsApps 占位。 */
+async function probePython(ctx, exec, cand) {
+  if (/windowsapps/i.test(cand.exe)) return { ok: false, why: 'WindowsApps 占位解释器（不是真实 Python）' }
+  const cmd = `$env:PYTHONIOENCODING='utf-8'; & ${cand.inv} -c "import sys; print(sys.executable)"`
+  let res
+  try {
+    const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
+    res = await shellResult(ctx, ctx.shell.resolve({
+      command: cmd,
+      workdir: process.cwd(),
+      timeoutMs: 20_000,
+      ...(policy ? { sandboxPolicy: policy } : {}),
+    }))
+  } catch (error) {
+    return { ok: false, why: error instanceof Error ? error.message : String(error) }
+  }
+  const out = String(res.stdout?.text ?? '').trim()
+  const err = String(res.stderr?.text ?? '').trim()
+  if (res.exitCode !== 0) {
+    return { ok: false, why: `退出码 ${res.exitCode}${res.timedOut ? '（超时）' : ''}：${err || out || '(无输出)'}` }
+  }
+  const exe = out.split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+  if (!exe) return { ok: false, why: '自检没有输出解释器路径' }
+  if (/windowsapps/i.test(exe)) return { ok: false, why: `自检得到 WindowsApps 占位路径 ${exe}` }
+  return { ok: true, exe }
+}
+
+/** 本会话可用的 Python 解释器；成功与失败都按会话缓存，不重复探测。 */
+async function resolvePython(ctx, exec) {
+  const key = exec?.agent?.session?.id || ''
+  const hit = PY_CACHE.get(key)
+  if (hit) {
+    if (hit.ok) return hit
+    throw new Error(hit.message)
+  }
+  const tried = []
+  for (const cand of pythonCandidates()) {
+    const r = await probePython(ctx, exec, cand)
+    if (r.ok) {
+      const ok = { ok: true, inv: cand.inv, exe: r.exe, source: cand.source }
+      PY_CACHE.set(key, ok)
+      return ok
+    }
+    tried.push(`- ${cand.source}（${cand.exe}）：${r.why}`)
+    if (cand.explicit) {
+      const msg = `Python 解释器不可用：${cand.source} 指定的 ${cand.exe} 自检失败（${r.why}）\n设置方法：改插件配置 python，或改环境变量 PLCDECODE_PYTHON／DSH_PYTHON 指向可用的 python.exe；去掉该设置则自动查找 DSH 内置运行时。`
+      PY_CACHE.set(key, { ok: false, message: msg })
+      throw new Error(msg)
+    }
+  }
+  const msg = `Python 解释器不可用：没有找到能运行的 Python（依赖 Python 的工具需要它）\n已尝试：\n${tried.join('\n')}\n设置方法：在插件配置里填 python，或设环境变量 PLCDECODE_PYTHON 指向 python.exe。`
+  PY_CACHE.set(key, { ok: false, message: msg })
+  throw new Error(msg)
+}
 const TIMEOUT_MS = 300_000
 /** 本插件自带的资源目录（smart 连线/网表脚本等） */
 const ASSETS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'assets')
@@ -165,6 +263,19 @@ function timestamp() {
 function sessionBase(agent) {
   const cwd = agent?.session?.header?.cwd
   return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd()
+}
+
+/** 中间文件临时目录：有会话工作区时放 <工作区>\_中间文件\plc-decode，由调用方用完删除；否则落系统临时目录。 */
+function midTempDir(exec, prefix) {
+  const ws = exec?.agent?.session?.header?.cwd
+  if (typeof ws === 'string' && ws.trim()) {
+    const root = join(ws, '_中间文件', 'plc-decode')
+    try {
+      mkdirSync(root, { recursive: true })
+      return mkdtempSync(join(root, prefix))
+    } catch { /* 退回系统临时目录 */ }
+  }
+  return mkdtempSync(join(tmpdir(), prefix))
 }
 
 /** 解码产物默认归档目录：<工作区>\解码归档\<项目文件夹名>\
@@ -257,7 +368,15 @@ async function shellResult(ctx, spec) {
 
 /** 通过 ctx.shell 前台运行一个 Python 脚本（继承会话沙箱策略 + WinError 5 重试一次）。 */
 async function runPy(ctx, script, args, workdir, signal, exec, toolDir = CODESYS_TOOLS_DIR) {
-  const cmd = `$env:PYTHONIOENCODING='utf-8'; & ${PY} ${psq(join(toolDir, script))} ${args.map(psq).join(' ')}`
+  let py
+  try {
+    py = await resolvePython(ctx, exec)
+  } catch (error) {
+    return { ok: false, pyError: true, text: error instanceof Error ? error.message : String(error) }
+  }
+  const ws = exec?.agent?.session?.header?.cwd
+  const midEnv = ws ? `$env:PLCDECODE_MIDDLE_DIR=${psq(join(ws, '_中间文件'))}; ` : ''
+  const cmd = `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& ${py.inv} -B ${psq(join(toolDir, script))} ${args.map(psq).join(' ')}`
   const policy = ctx.sandboxPolicy && exec && exec.agent
     ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
     : undefined
@@ -277,9 +396,35 @@ async function runPy(ctx, script, args, workdir, signal, exec, toolDir = CODESYS
   if (res.exitCode !== 0) {
     const reason = err || out || '(无输出)'
     const detail = res.timedOut ? '（超时）' : res.aborted ? '（已中止）' : ''
-    return { ok: false, text: `python 退出码 ${res.exitCode}${detail}\n${reason}` }
+    return { ok: false, text: `python 退出码 ${res.exitCode}${detail}（解释器：${py.exe}）\n${reason}` }
   }
   return { ok: true, text: out }
+}
+
+/** 按绝对路径跑 Python 脚本（HMI 侧复用同一套解释器发现与中间文件约定）；成功返回 stdout，失败抛错。 */
+async function runPyAbs(ctx, scriptAbs, argv, workdir, signal, exec) {
+  let py
+  try {
+    py = await resolvePython(ctx, exec)
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : String(error))
+  }
+  const ws = exec?.agent?.session?.header?.cwd
+  const midEnv = ws ? `$env:PLCDECODE_MIDDLE_DIR=${psq(join(ws, '_中间文件'))}; ` : ''
+  const cmd = `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& ${py.inv} -B ${psq(scriptAbs)} ${argv.map(psq).join(' ')}`
+  const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
+  const spec = ctx.shell.resolve({
+    command: cmd,
+    workdir,
+    timeoutMs: TIMEOUT_MS,
+    ...(policy ? { sandboxPolicy: policy } : {}),
+    ...(signal ? { signal } : {}),
+  })
+  const res = await shellResult(ctx, spec)
+  const out = String(res.stdout?.text ?? '').trim()
+  const err = String(res.stderr?.text ?? '').trim()
+  if (res.exitCode !== 0) throw new Error(`python 退出码 ${res.exitCode}（解释器：${py.exe}）\n${err || out || '(无输出)'}`)
+  return out
 }
 
 /** 识别工程类型（按文件头 4 字节） */
@@ -351,12 +496,9 @@ function requireDvp(dvp, usage) {
   return abs
 }
 
-/** 预建输出目录及其子目录（治 WinError 5：目录存在时 python makedirs exist_ok 不再报错）。
- *  2026-11-05：dvp 产物只有「解码报告.md」，不再为它建 extracted/、pous/ 两个空目录。 */
-function precreateOutDir(outd, kind = 'project') {
-  for (const sub of kind === 'dvp' ? [''] : ['', 'extracted', 'pous']) {
-    try { mkdirSync(join(outd, sub), { recursive: true }) } catch { /* 留给 python */ }
-  }
+/** 预建输出目录（只建工程归档目录本身；extracted/pous/raw 由脚本按需创建，失败时不留空目录）。 */
+function precreateOutDir(outd, _kind = 'project') {
+  try { mkdirSync(outd, { recursive: true }) } catch { /* 留给 python */ }
 }
 
 /** 解码 .project/.dvp 到统一归档 `<工作区>\解码归档\<工程文件名>\`（原默认写工程旁 `导出_<时间戳>`，与工作区归档规则冲突）；
@@ -373,7 +515,7 @@ async function decodeCodesysProject(ctx, projPath, signal, exec, outDir, base) {
   // 抽出来至少能回答「有哪些变量/功能点」，并明确告诉调用方逻辑读不到。
   let degraded = false
   let out = result
-  if (!out.ok && kind === 'project') {
+  if (!out.ok && kind === 'project' && !out.pyError) {
     const fb = await runPy(ctx, 'precompile_extract.py', [abs, outd], dir, signal, exec)
     if (fb.ok) { out = fb; degraded = true }
     else throw new Error(`${out.text}\n\n（已尝试加密工程降级通道，也失败）\n${fb.text}`)
@@ -3043,9 +3185,12 @@ export function apply(ctx, config = {}) {
   // 2026-11-05：读插件配置的归档根目录（config.archiveDir）。不配置时保持旧行为不变。
   const cfg = config && typeof config === 'object' ? config : {}
   if (typeof cfg.archiveDir === 'string' && cfg.archiveDir.trim()) ARCHIVE_ROOT = cfg.archiveDir.trim()
+  if (typeof cfg.python === 'string' && cfg.python.trim()) CONFIG_PYTHON = cfg.python.trim()
+  if (typeof cfg.leadsysExe === 'string' && cfg.leadsysExe.trim()) CONFIG_LEADSYS_EXE = cfg.leadsysExe.trim()
+  if (typeof cfg.leadsysProfile === 'string' && cfg.leadsysProfile.trim()) CONFIG_LEADSYS_PROFILE = cfg.leadsysProfile.trim()
 
   // 触摸屏（HMI）工程解码：画面/控件/变量/地址，与 PLC 侧共用同一插件行（hmi.js）。
-  registerHmi(ctx)
+  registerHmi(ctx, { archiveRootPath: (base) => archiveRootPath(base), runPyAbs })
   applyHmiI18n(ctx)
   applyHmiAutoresize(ctx)
 
@@ -3726,24 +3871,105 @@ export function apply(ctx, config = {}) {
     },
   })
 
-/** 编辑器可执行文件的候选位置：参数 → 环境变量 → 本机安装目录。 */
-function findEditor(explicit) {
-  const cands = []
-  if (explicit) cands.push(explicit)
-  if (process.env.LEADSYS_STUDIO_EXE) cands.push(process.env.LEADSYS_STUDIO_EXE)
-  for (const root of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']]) {
-    if (root) cands.push(join(root, 'Leadshine', 'CODESYS', 'Common', 'LeadSys Studio.exe'))
+let EDITOR_AUTO_CACHE = null
+
+/** 从注册表找 LeadSys Studio 的安装位置：卸载登记项 InstallLocation、App Paths、.project 文件关联；读不到返回空。 */
+function registryEditorCandidates() {
+  if (process.platform !== 'win32') return { uninstall: [], appPaths: [], assoc: [] }
+  const script = String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+$u = @(Get-ItemProperty 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','Registry::HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object { $_.DisplayName -match 'LeadSys' } | ForEach-Object { @{ name = $_.DisplayName; location = $_.InstallLocation; icon = $_.DisplayIcon } })
+$ap = @()
+foreach ($k in 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\LeadSys Studio.exe','Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\LeadSys Studio.exe','Registry::HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\LeadSys Studio.exe') { $v = (Get-ItemProperty -Path $k).'(default)'; if ($v) { $ap += $v } }
+$assoc = @()
+foreach ($k in 'Registry::HKEY_CLASSES_ROOT\.project','Registry::HKEY_CURRENT_USER\SOFTWARE\Classes\.project','Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\.project') { $ext = (Get-ItemProperty -Path $k).'(default)'; if ($ext) { foreach ($c in "Registry::HKEY_CLASSES_ROOT\$ext\shell\open\command", "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\$ext\shell\open\command", "Registry::HKEY_CURRENT_USER\SOFTWARE\Classes\$ext\shell\open\command") { $v = (Get-ItemProperty -Path $c).'(default)'; if ($v) { $assoc += $v } } } }
+@{ uninstall = $u; appPaths = $ap; assoc = $assoc } | ConvertTo-Json -Depth 4 -Compress
+`
+  try {
+    const raw = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+    const data = JSON.parse(String(raw).trim() || '{}')
+    const arr = (v) => (Array.isArray(v) ? v : (v ? [v] : []))
+    return { uninstall: arr(data.uninstall), appPaths: arr(data.appPaths), assoc: arr(data.assoc) }
+  } catch {
+    return { uninstall: [], appPaths: [], assoc: [] }
   }
-  for (const c of cands) {
-    if (c && existsSync(c)) return c
-  }
-  return null
 }
 
+/** 从命令行（App Paths 或文件关联 command）里取 exe 路径。 */
+function exeFromCommand(cmd) {
+  const s = String(cmd ?? '').trim()
+  const m = s.match(/^"([^"]+\.exe)"/i) || s.match(/^([^\s"]+\.exe)/i) || s.match(/([A-Za-z]:\\[^"]*?\.exe)/i)
+  return m ? m[1] : ''
+}
 
-/** 编辑器 profile 名：参数 → 环境变量 → 安装目录 Profiles 里第一份 .profile。 */
+/** 编辑器可执行文件：参数 → 插件配置 → 环境变量 → 注册表（InstallLocation／App Paths／文件关联）→ Program Files 默认。返回 {exe, checked}。 */
+function findEditorChecked(explicit) {
+  const direct = []
+  if (explicit) direct.push({ path: String(explicit), source: '参数 exe' })
+  if (CONFIG_LEADSYS_EXE) direct.push({ path: CONFIG_LEADSYS_EXE, source: '插件配置 leadsysExe' })
+  if (process.env.LEADSYS_STUDIO_EXE) direct.push({ path: process.env.LEADSYS_STUDIO_EXE, source: '环境变量 LEADSYS_STUDIO_EXE' })
+  const checked = []
+  const push = (p, source) => {
+    if (!p) return
+    const key = p.toLowerCase()
+    if (checked.some(c => c.path.toLowerCase() === key)) return
+    checked.push({ path: p, source })
+  }
+  for (const c of direct) push(c.path, c.source)
+  for (const c of direct) {
+    if (c.path && existsSync(c.path)) return { exe: c.path, checked }
+  }
+  // 慢查找（注册表 + 默认目录）只做一次并缓存；显式参数/配置/环境变量仍每次先试。
+  if (!EDITOR_AUTO_CACHE) {
+    const auto = []
+    const add = (p, source) => { if (p && !auto.some(a => a.path.toLowerCase() === p.toLowerCase())) auto.push({ path: p, source }) }
+    const reg = registryEditorCandidates()
+    for (const u of reg.uninstall) {
+      const loc = String(u.location || '').trim()
+      if (loc) {
+        add(join(loc, 'CODESYS', 'Common', 'LeadSys Studio.exe'), `注册表 InstallLocation ${loc}`)
+        add(join(loc, 'Common', 'LeadSys Studio.exe'), `注册表 InstallLocation ${loc}`)
+        add(join(loc, 'LeadSys Studio.exe'), `注册表 InstallLocation ${loc}`)
+      }
+      const icon = String(u.icon || '').split(',')[0].replace(/^"|"$/g, '').trim()
+      if (/\.exe$/i.test(icon)) add(icon, `注册表卸载项 ${u.name || 'LeadSys Studio'}`)
+    }
+    for (const v of reg.appPaths) {
+      const p = exeFromCommand(v) || String(v || '').trim()
+      add(p, '注册表 App Paths')
+    }
+    for (const v of reg.assoc) {
+      const p = exeFromCommand(v)
+      if (p && /LeadSys Studio/i.test(p)) add(p, '注册表 .project 文件关联')
+    }
+    for (const root of [process.env['ProgramFiles'], process.env['ProgramFiles(x86)']]) {
+      if (root) add(join(root, 'Leadshine', 'CODESYS', 'Common', 'LeadSys Studio.exe'), 'Program Files 默认位置')
+    }
+    EDITOR_AUTO_CACHE = auto
+  }
+  for (const c of EDITOR_AUTO_CACHE) push(c.path, c.source)
+  for (const c of EDITOR_AUTO_CACHE) {
+    if (existsSync(c.path)) return { exe: c.path, checked }
+  }
+  return { exe: null, checked }
+}
+
+/** 编辑器可执行文件的候选位置：参数 → 插件配置 → 环境变量 → 注册表 → 本机安装目录。 */
+function findEditor(explicit) {
+  return findEditorChecked(explicit).exe
+}
+
+/** 没找到编辑器时的说明：附已检查路径与设置方法。 */
+function describeEditorMissing(checked) {
+  const list = checked.map(c => `- ${c.path}（${c.source}）`).join('\n')
+  return '没找到 LeadSys Studio：给它传 exe 参数，或设环境变量 LEADSYS_STUDIO_EXE／插件配置 leadsysExe。'
+    + (list ? `\n已检查：\n${list}` : '')
+}
+
+/** 编辑器 profile 名：参数 → 插件配置 → 环境变量 → 安装目录 Profiles 里第一份 .profile。 */
 function findProfile(exe, explicit) {
   if (explicit) return explicit
+  if (CONFIG_LEADSYS_PROFILE) return CONFIG_LEADSYS_PROFILE
   if (process.env.LEADSYS_PROFILE) return process.env.LEADSYS_PROFILE
   const base = join(dirname(exe), '..', 'Profiles')
   try {
@@ -3837,7 +4063,7 @@ function readOpenProbe(resFile) {
 
 /** 把打开失败的文本归类：库缺失 / profile 不对 / 文件损坏或不可读 / 文件被占用 / 超时 / 未归类。 */
 function classifyOpenFailure(text, res) {
-  if (/不能打开库|库[^\n]*(未安装|没有安装|缺失)|library[^\n]*(not found|not installed)/i.test(text)) return '库缺失'
+  if (/不能打开库|还没有被安装到系统中|占位符库[^\n]*不能被解析|加载一个或多个库失败|库[^\n]*(未安装|没有安装|缺失)|library[^\n]*(not found|not installed)/i.test(text)) return '库缺失'
   if (/profile/i.test(text)) return 'profile 不对'
   if (/占用|正在使用|in use|being used|locked|被锁/i.test(text)) return '文件被占用'
   if (/损坏|corrupt|invalid|无法打开|读取失败|cannot open/i.test(text)) return '文件损坏或不可读'
@@ -3845,32 +4071,42 @@ function classifyOpenFailure(text, res) {
   return '未归类'
 }
 
-/** 探测失败时的文字：失败原文 + 原因分类；脚本没走完时再给最后阶段、退出码与编辑器输出末尾。 */
+const OPEN_CLASS_SLUG = {
+  '库缺失': 'library-missing',
+  'profile 不对': 'profile',
+  '文件被占用': 'file-locked',
+  '文件损坏或不可读': 'corrupt',
+  '超时': 'timeout',
+  '未归类': 'unclassified',
+}
+
+/** 探测失败时的文字：失败原文 + 原因分类 + 编辑器输出末尾 20 行；脚本没走完时再给最后阶段与退出码。 */
 function describeOpenProbe(probe, res) {
   const log = [String(res?.stdout?.text ?? ''), String(res?.stderr?.text ?? '')].filter(Boolean).join('\n')
   const head = probe.failed
     ? probe.failed
     : `脚本未完成（没有 OPENED 也没有 FAILED）：最后阶段 ${probe.lastStage}，退出码 ${res?.exitCode ?? '未知'}${res?.timedOut ? '，超时' : ''}`
   const parts = [head, `分类：${classifyOpenFailure(head + '\n' + probe.failedRepr + '\n' + log, res)}`]
-  if (!probe.failed) {
-    const tail = log.trim().split(/\r?\n/).slice(-12).join('\n')
-    if (tail) parts.push(`编辑器输出：\n${tail}`)
-  }
+  const tail = log.trim().split(/\r?\n/).filter(Boolean).slice(-20).join('\n')
+  if (tail) parts.push(`编辑器输出（末尾）：\n${tail}`)
   return parts.join('\n')
 }
 
 /** 复制临时副本、跑无头打开脚本、读结果；临时目录用完即删。 */
 async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix, scriptName }) {
-  const tmp = mkdtempSync(join(tmpdir(), tmpPrefix))
+  const tmp = midTempDir(exec, tmpPrefix)
   try {
     const copy = join(tmp, 'probe.project')
     cpSync(abs, copy)
     const resFile = join(tmp, 'result.txt')
+    const outFile = join(tmp, 'editor-stdout.txt')
+    const errFile = join(tmp, 'editor-stderr.txt')
     const scriptFile = join(tmp, scriptName)
     writeFileSync(scriptFile, OPEN_SCRIPT(copy, resFile), 'utf8')
     // --noUI 下编辑器要求 profile 与脚本路径带着引号传进去；PowerShell 直接 & 调用会把内层引号吃掉，
     // 用 Start-Process -ArgumentList 才留得住。
-    const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))}; exit $p.ExitCode`
+    // 不重定向就看不到编辑器 stderr（缺库等真因都在那里）：写到临时文件，读入返回日志。
+    const cmd = `$p = Start-Process -FilePath ${psq(exe)} -ArgumentList ${psq('--profile="' + profile + '"')},'--noUI',${psq('--runscript="' + scriptFile + '"')} -Wait -PassThru -WorkingDirectory ${psq(dirname(exe))} -RedirectStandardOutput ${psq(outFile)} -RedirectStandardError ${psq(errFile)}; exit $p.ExitCode`
     const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
     const spec = ctx.shell.resolve({
       command: cmd,
@@ -3880,9 +4116,14 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
       ...(exec && exec.signal ? { signal: exec.signal } : {}),
     })
     const res = await shellResult(ctx, spec)
-    const log = [String(res.stdout?.text ?? ''), String(res.stderr?.text ?? '')].filter(Boolean).join('\n')
+    const readText = (f) => { try { return existsSync(f) ? readFileSync(f, 'utf8') : '' } catch { return '' } }
+    const fileOut = readText(outFile)
+    const fileErr = readText(errFile)
+    const out = fileOut || String(res.stdout?.text ?? '')
+    const err = fileErr || String(res.stderr?.text ?? '')
+    const log = [out, err].filter(Boolean).join('\n')
     const result = readOpenProbe(resFile)
-    return { ...result, res, log }
+    return { ...result, res: { ...res, stdout: { text: out }, stderr: { text: err } }, log }
   } finally {
     try {
       rmSync(tmp, { recursive: true, force: true })
@@ -3890,6 +4131,44 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
       /* 临时目录删不掉不影响结论 */
     }
   }
+}
+
+/** 统一实开流程（codesys-open-check 与 plc-hidden-open 共用）：探测 + 失败归因。
+ *  给了 orig（原件/基线）且当前打不开时，用同一方式复跑原件：
+ *  原件能打开 → 改动导致；原件同样因缺库打不开 → 环境阻断。openable 判定始终按当前文件真实结果。 */
+async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix, scriptName, orig }) {
+  const probe = await runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix, scriptName })
+  const probeHead = probe.failed
+    || `脚本未完成（没有 OPENED 也没有 FAILED）：最后阶段 ${probe.lastStage}，退出码 ${probe.res?.exitCode ?? '未知'}`
+  const classificationZh = probe.opened
+    ? '打开通过'
+    : classifyOpenFailure(probeHead + '\n' + probe.failedRepr + '\n' + probe.log, probe.res)
+  const classification = probe.opened ? 'opened' : (OPEN_CLASS_SLUG[classificationZh] || 'unclassified')
+  let blockedReason = ''
+  let baseline = null
+  if (!probe.opened && orig) {
+    const origAbs = resolve(orig)
+    if (existsSync(origAbs)) {
+      baseline = await runOpenProbe(ctx, exec, { abs: origAbs, exe, profile, timeoutMs, tmpPrefix: tmpPrefix + 'orig-', scriptName })
+      if (baseline.opened) {
+        blockedReason = '改动导致（原件能打开，改后打不开）'
+      } else {
+        const bHead = baseline.failed
+          || `脚本未完成（没有 OPENED 也没有 FAILED）：最后阶段 ${baseline.lastStage}，退出码 ${baseline.res?.exitCode ?? '未知'}`
+        const bZh = classifyOpenFailure(bHead + '\n' + baseline.failedRepr + '\n' + baseline.log, baseline.res)
+        if (bZh === classificationZh) {
+          blockedReason = bZh === '库缺失'
+            ? '环境阻断（原件同样因缺库打不开，不是本次改动造成）'
+            : `环境阻断（原件同样打不开：${bZh}）`
+        } else {
+          blockedReason = `原件同样打不开（${bZh}），与当前分类不同，不能归为改动导致`
+        }
+      }
+    } else {
+      blockedReason = `原件不存在，未做归因复跑：${orig}`
+    }
+  }
+  return { opened: probe.opened, probe, baseline, log: probe.log, classification, classificationZh, blockedReason }
 }
 
 
@@ -3937,14 +4216,14 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
         const abs = resolve(args.file)
         if (!existsSync(abs) || !/\.dpa$/i.test(abs)) throw new Error(`不是可读的 .dpa 文件: ${args.file}`)
         if (args.action === 'list') {
-          const r = await runPy(ctx, 'dpa_tools.py', ['list', abs], dirname(abs), sig, undefined, HMI_TOOLS_DIR)
+      const r = await runPy(ctx, 'dpa_tools.py', ['list', abs], dirname(abs), sig, exec, HMI_TOOLS_DIR)
           return { ok: r.ok, text: r.text }
         }
         if (args.action === 'check') {
           if (!args.orig) throw new Error('check 需要 orig：改前原件路径')
           const orig = resolve(args.orig)
           if (!existsSync(orig)) throw new Error(`原件不存在: ${args.orig}`)
-          const r = await runPy(ctx, 'dpa_tools.py', ['check', abs, '--orig', orig], dirname(abs), sig, undefined, HMI_TOOLS_DIR)
+      const r = await runPy(ctx, 'dpa_tools.py', ['check', abs, '--orig', orig], dirname(abs), sig, exec, HMI_TOOLS_DIR)
           return { ok: r.ok, text: r.text }
         }
         if (args.action !== 'set') throw new Error('action 只能是 list／set／check')
@@ -3952,11 +4231,11 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
         const out = resolve(args.output)
         if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于原件；工具只写新文件')
         if (!Array.isArray(args.changes) || args.changes.length === 0) throw new Error('set 需要非空 changes 数组')
-        const tmp = mkdtempSync(join(tmpdir(), 'dsh-dpa-edit-'))
+        const tmp = midTempDir(exec, 'dsh-dpa-edit-')
         try {
           const plan = join(tmp, 'plan.json')
           writeFileSync(plan, JSON.stringify(args.changes), 'utf8')
-          const r = await runPy(ctx, 'dpa_tools.py', ['set', abs, out, '--plan', plan], dirname(abs), sig, undefined, HMI_TOOLS_DIR)
+          const r = await runPy(ctx, 'dpa_tools.py', ['set', abs, out, '--plan', plan], dirname(abs), sig, exec, HMI_TOOLS_DIR)
           return { ok: r.ok, text: r.text + (r.ok ? '\n只改控件地址字段；未改宏、未增删控件。' : '') }
         } finally {
           try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录不影响结果 */ }
@@ -4034,8 +4313,8 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
     async execute(args, exec) {
       const { abs, kind } = requireProject(args.file, '用法: codesys-libs{file=<工程.project>}')
       if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
-      const exe = findEditor(args.exe)
-      if (!exe) return { ok: false, text: '没找到 LeadSys Studio：传 exe 参数或设 LEADSYS_STUDIO_EXE。' }
+      const { exe, checked } = findEditorChecked(args.exe)
+      if (!exe) return { ok: false, text: describeEditorMissing(checked) }
       const profile = findProfile(exe, args.profile)
       if (!profile) return { ok: false, text: '没认出编辑器 profile：传 profile 参数或设 LEADSYS_PROFILE。' }
       const timeout = Math.max(30, Math.min(600, Number(args.timeoutSeconds) || 180)) * 1000
@@ -4073,7 +4352,7 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
   // ── 工具：用软件自己验证能不能打开 ──
   ctx.tools.register({
     name: 'codesys-open-check',
-    description: '软件实开检查（可打开标记）：复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本。真实打开成功时返回 openable=true 并按文件内容哈希写通过标记，check_edit.py 的 openable 项才判过；打不开返回 openable=false、失败原文与原因分类，脚本没走完时报最后阶段与编辑器输出，并撤掉同内容标记，须先查因修复再重检。脚本不含保存，原路径工程不交给无头进程。',
+    description: '软件实开检查（可打开标记）：复制到临时目录，用 LeadSys 无界面只打开／关闭临时副本。真实打开成功时返回 openable=true 并按文件内容哈希写通过标记，check_edit.py 的 openable 项才判过；打不开返回 openable=false、失败原文、原因分类与编辑器输出末尾（含缺库等真因），并撤掉同内容标记，须先查因修复再重检。给 orig（原件／基线）时复跑原件：原件能打开标「改动导致」，原件同样缺库打不开标「环境阻断」。脚本不含保存，原路径工程不交给无头进程。',
     parameters: {
       type: 'object',
       properties: {
@@ -4081,6 +4360,7 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
         exe: { type: 'string', description: '可选：LeadSys Studio 可执行文件路径' },
         profile: { type: 'string', description: '可选：编辑器 profile 名（如安装目录 Profiles 下 .profile 文件的文件名）' },
         timeoutSeconds: { type: 'number', description: '可选：等待打开的超时秒数，默认 240' },
+        orig: { type: 'string', description: '可选：原件／基线 .project 路径；失败时复跑它区分「环境阻断」与「改动导致」' },
       },
       required: ['file'],
       additionalProperties: false,
@@ -4091,6 +4371,8 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
         properties: {
           ok: { type: 'boolean' },
           openable: { type: 'boolean' },
+          classification: { type: 'string' },
+          blockedReason: { type: 'string' },
           text: { type: 'string' },
         },
         required: ['ok', 'openable', 'text'],
@@ -4100,12 +4382,12 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
     },
     async execute(args, exec) {
       const { abs } = requireProject(args.file, '用法: codesys-open-check{file=<工程.project>}')
-      const exe = findEditor(args.exe)
+      const { exe, checked } = findEditorChecked(args.exe)
       if (!exe) {
         return {
           ok: false,
           openable: false,
-          text: '没找到 LeadSys Studio：给它传 exe 参数，或设环境变量 LEADSYS_STUDIO_EXE。',
+          text: describeEditorMissing(checked),
         }
       }
       const profile = findProfile(exe, args.profile)
@@ -4118,16 +4400,19 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
       }
       const timeout = Math.max(30, Math.min(900, Number(args.timeoutSeconds) || 240)) * 1000
       try {
-        const probe = await runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-open-check-', scriptName: 'open_check.py' })
-        if (probe.opened) {
+        const r = await openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-open-check-', scriptName: 'open_check.py', orig: args.orig })
+        if (r.opened) {
           writeOpenMarker(abs, true)
-          return { ok: true, openable: true, text: `✅ 软件自己打开通过：${basename(abs)}\n标记：openable=true（已按当前文件内容登记，check_edit.py 的 openable 项可判过）` }
+          return { ok: true, openable: true, classification: 'opened', text: `✅ 软件自己打开通过：${basename(abs)}\n编辑器：${exe}\nprofile：${profile}\n标记：openable=true（已按当前文件内容登记，check_edit.py 的 openable 项可判过）` }
         }
         writeOpenMarker(abs, false)
+        const reason = r.blockedReason ? `\n归因：${r.blockedReason}` : ''
         return {
           ok: false,
           openable: false,
-          text: `❌ 软件打不开：${basename(abs)}\n${describeOpenProbe(probe, probe.res)}\n标记：openable=false（同内容旧标记已撤；先查因修复，再重新做本检查）`,
+          classification: r.classification,
+          ...(r.blockedReason ? { blockedReason: r.blockedReason } : {}),
+          text: `❌ 软件打不开：${basename(abs)}\n编辑器：${exe}\nprofile：${profile}\n${describeOpenProbe(r.probe, r.probe.res)}\n分类代码：${r.classification}${reason}\n标记：openable=false（同内容旧标记已撤；先查因修复，再重新做本检查）`,
         }
       } catch (error) {
         try { writeOpenMarker(abs, false) } catch { /* 保留原始异常 */ }
@@ -4139,7 +4424,7 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
   // ── 工具：四款 PLC 软件实开检查（隐藏窗口：台达/西门子/欧姆龙；雷赛走无界面）──
   ctx.tools.register({
     name: 'plc-hidden-open',
-    description: 'PLC 工程软件实开验证（隐藏窗口/无界面）：把工程复制到临时目录，在独立 Win32 隐藏桌面启动软件打开副本——台达 .dvp→WPLSoft、西门子 .smart→STEP 7-Micro/WIN SMART、欧姆龙 .cxp/.cxt→CX-Programmer，窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；雷赛 .project→LeadSys Studio --noUI 无界面打开。返回是否打开通过、主窗口标题、错误弹窗与窗口截图路径（供 AI 核对界面/梯形图）；只读临时副本，不改原件。AI 做改后软件实开验证时用本工具，不要用可见窗口启动软件。',
+    description: 'PLC 工程软件实开验证（隐藏窗口/无界面）：把工程复制到临时目录，在独立 Win32 隐藏桌面启动软件打开副本——台达 .dvp→WPLSoft、西门子 .smart→STEP 7-Micro/WIN SMART、欧姆龙 .cxp/.cxt→CX-Programmer，窗口不进入用户桌面、不抢焦点、不控制用户桌面（不切桌面、不模拟键鼠、不读写剪贴板），同软件已在运行时拒开；雷赛 .project→LeadSys Studio --noUI 无界面打开，打不开时返回失败原文、分类与编辑器输出末尾，给 orig 时复跑原件区分「环境阻断」与「改动导致」。返回是否打开通过、主窗口标题、错误弹窗与窗口截图路径（供 AI 核对界面/梯形图）；只读临时副本，不改原件。AI 做改后软件实开验证时用本工具，不要用可见窗口启动软件。',
     parameters: {
       type: 'object',
       properties: {
@@ -4147,6 +4432,7 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
         exe: { type: 'string', description: '可选：软件可执行文件路径；默认从环境变量、文件关联与本机常见安装位置查找。' },
         profile: { type: 'string', description: '可选：仅雷赛 .project 用，LeadSys 的 profile 名。' },
         timeoutSeconds: { type: 'number', description: '可选：等待打开的超时秒数；默认 45（.project 默认 240）。' },
+        orig: { type: 'string', description: '可选：仅雷赛 .project 用，原件／基线路径；失败时复跑它区分「环境阻断」与「改动导致」' },
       },
       required: ['file'],
       additionalProperties: false,
@@ -4154,7 +4440,7 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
     output: {
       schema: {
         type: 'object',
-        properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        properties: { ok: { type: 'boolean' }, classification: { type: 'string' }, blockedReason: { type: 'string' }, text: { type: 'string' } },
         required: ['ok', 'text'],
         additionalProperties: false,
       },
@@ -4167,19 +4453,25 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
       if (!existsSync(abs)) throw new Error(`文件不存在: ${input}`)
       const lower = abs.toLowerCase()
       if (lower.endsWith('.project')) {
-        const exe = findEditor(args.exe)
-        if (!exe) return { ok: false, text: '没找到 LeadSys Studio：给它传 exe 参数，或设环境变量 LEADSYS_STUDIO_EXE。' }
+        const { exe, checked } = findEditorChecked(args.exe)
+        if (!exe) return { ok: false, text: describeEditorMissing(checked) }
         const profile = findProfile(exe, args.profile)
         if (!profile) return { ok: false, text: `没认出编辑器 profile：传 profile 参数，或设环境变量 LEADSYS_PROFILE（在 ${join(dirname(exe), '..', 'Profiles')} 里找 .profile 文件的文件名）。` }
         const timeout = Math.max(30, Math.min(900, Number(args.timeoutSeconds) || 240)) * 1000
         try {
-          const probe = await runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-plc-hidden-open-', scriptName: 'open_check.py' })
-          if (probe.opened) {
+          const r = await openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-plc-hidden-open-', scriptName: 'open_check.py', orig: args.orig })
+          if (r.opened) {
             writeOpenMarker(abs, true)
-            return { ok: true, text: `✅ 隐藏窗口实开通过：${basename(abs)}（LeadSys Studio）\n方式：LeadSys Studio --noUI 无界面打开临时副本，不创建可见窗口\n标记：openable=true` }
+            return { ok: true, classification: 'opened', text: `✅ 隐藏窗口实开通过：${basename(abs)}（LeadSys Studio）\n方式：LeadSys Studio --noUI 无界面打开临时副本，不创建可见窗口\n编辑器：${exe}\nprofile：${profile}\n标记：openable=true` }
           }
           writeOpenMarker(abs, false)
-          return { ok: false, text: `❌ 隐藏窗口实开未通过：${basename(abs)}（LeadSys Studio）\n${describeOpenProbe(probe, probe.res)}\n标记：openable=false` }
+          const reason = r.blockedReason ? `\n归因：${r.blockedReason}` : ''
+          return {
+            ok: false,
+            classification: r.classification,
+            ...(r.blockedReason ? { blockedReason: r.blockedReason } : {}),
+            text: `❌ 隐藏窗口实开未通过：${basename(abs)}（LeadSys Studio）\n编辑器：${exe}\nprofile：${profile}\n${describeOpenProbe(r.probe, r.probe.res)}\n分类代码：${r.classification}${reason}\n标记：openable=false`,
+          }
         } catch (error) {
           try { writeOpenMarker(abs, false) } catch { /* 保留原始异常 */ }
           return { ok: false, text: (error instanceof Error ? error.message : String(error)) }
@@ -4324,21 +4616,59 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
     if (!existsSync(abs) || !/\.dvp$/i.test(abs)) throw new Error(`不是可读的 .dvp 文件: ${args.file}`)
     const action = args.action
     if (action === 'list') {
-      const r = await runPy(ctx, 'dvp_edit.py', ['info', abs], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+      const r = await runPy(ctx, 'dvp_edit.py', ['info', abs], dirname(abs), sig, exec, DVP_TOOLS_DIR)
       return { ok: r.ok, text: r.text + (r.ok ? '\n只读结构信息；WPLSoft 能否打开/编译不由本工具判定。' : '') }
+    }
+    if (action === 'rows') {
+      const r = await runPy(ctx, 'dvp_edit.py', ['rows', abs], dirname(abs), sig, exec, DVP_TOOLS_DIR)
+      return { ok: r.ok, text: r.text }
     }
     if (action === 'check') {
       if (!args.baseline) throw new Error('check 需要 baseline：改动前的基线 .dvp 路径')
       const base = resolve(args.baseline)
       if (!existsSync(base) || !/\.dvp$/i.test(base)) throw new Error(`基线不存在或不是 .dvp: ${args.baseline}`)
-      const r = await runPy(ctx, 'dvp_edit.py', ['check', abs, '--baseline', base], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+      const r = await runPy(ctx, 'dvp_edit.py', ['check', abs, '--baseline', base], dirname(abs), sig, exec, DVP_TOOLS_DIR)
       return { ok: r.ok, text: r.text }
     }
-    if (action !== 'set-comment' && action !== 'patch-records') throw new Error('action 只能是 list／set-comment／patch-records／check')
+    if (action === 'add-network') {
+      if (!args.output) throw new Error('add-network 需要 output：新文件路径，原件保留不动')
+      const out = resolve(args.output)
+      if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
+      if (!Number.isInteger(args.templateRow) || args.templateRow < 1) {
+        throw new Error('add-network 需要 templateRow：模板行号（1 起，先用 action=rows 查看各行起始列/步号）')
+      }
+      if (args.insertAfterRow !== undefined && (!Number.isInteger(args.insertAfterRow) || args.insertAfterRow < 1)) {
+        throw new Error('insertAfterRow 必须是 1 起行号（插在该行之后；默认插在 END 行之前）')
+      }
+      const tmp = midTempDir(exec, 'dsh-dvp-add-')
+      try {
+        const argv = ['add-network', abs, '--template-row', String(args.templateRow), '--output', out]
+        if (args.insertAfterRow !== undefined) argv.push('--insert-after-row', String(args.insertAfterRow))
+        if (args.replacements !== undefined) {
+          if (!Array.isArray(args.replacements) || args.replacements.length === 0) throw new Error('replacements 必须是非空数组')
+          const f = join(tmp, 'replacements.json')
+          writeFileSync(f, JSON.stringify(args.replacements), 'utf8')
+          argv.push('--replacements-json', f)
+        }
+        if (args.updates !== undefined) {
+          if (!args.updates || typeof args.updates !== 'object' || Array.isArray(args.updates) || Object.keys(args.updates).length === 0) {
+            throw new Error('updates 必须是非空对象 {地址: 批注}')
+          }
+          const f = join(tmp, 'comments.json')
+          writeFileSync(f, JSON.stringify(args.updates), 'utf8')
+          argv.push('--updates-json', f)
+        }
+        const r = await runPy(ctx, 'dvp_edit.py', argv, dirname(abs), sig, exec, DVP_TOOLS_DIR)
+        return { ok: r.ok, text: r.text + (r.ok ? '\n改后请跑 action=check（baseline=原件）并用 plc-hidden-open 实开；编译/运行以 WPLSoft 为准。' : '') }
+      } finally {
+        try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
+      }
+    }
+    if (action !== 'set-comment' && action !== 'patch-records') throw new Error('action 只能是 list／rows／set-comment／patch-records／add-network／check')
     if (!args.output) throw new Error(`${action} 需要 output：新文件路径，原件保留不动`)
     const out = resolve(args.output)
     if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
-    const tmp = mkdtempSync(join(tmpdir(), 'dsh-dvp-edit-'))
+    const tmp = midTempDir(exec, 'dsh-dvp-edit-')
     try {
       if (action === 'set-comment') {
         if (!args.updates || typeof args.updates !== 'object' || Array.isArray(args.updates) || Object.keys(args.updates).length === 0) {
@@ -4346,13 +4676,13 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
         }
         const f = join(tmp, 'updates.json')
         writeFileSync(f, JSON.stringify(args.updates), 'utf8')
-        const r = await runPy(ctx, 'dvp_edit.py', ['comments', abs, '--updates-json', f, '--output', out], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+        const r = await runPy(ctx, 'dvp_edit.py', ['comments', abs, '--updates-json', f, '--output', out], dirname(abs), sig, exec, DVP_TOOLS_DIR)
         return { ok: r.ok, text: r.text + (r.ok ? '\n只改 Device Comment 文本；程序区、头部、尾结构不改。软件实开前请保留无批注原件。' : '') }
       }
       if (!Array.isArray(args.changes) || args.changes.length === 0) throw new Error('patch-records 需要非空 changes 数组')
       const f = join(tmp, 'changes.json')
       writeFileSync(f, JSON.stringify(args.changes), 'utf8')
-      const r = await runPy(ctx, 'dvp_edit.py', ['patch', abs, '--changes-json', f, '--output', out], dirname(abs), sig, undefined, DVP_TOOLS_DIR)
+        const r = await runPy(ctx, 'dvp_edit.py', ['patch', abs, '--changes-json', f, '--output', out], dirname(abs), sig, exec, DVP_TOOLS_DIR)
       return { ok: r.ok, text: r.text + (r.ok ? '\n仅精确等长记录替换；改后软件实开验证用 plc-hidden-open（隐藏窗口），可编译性以软件为准。' : '') }
     } finally {
       try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
@@ -4361,14 +4691,14 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
 
   ctx.tools.register({
     name: 'dvp-edit',
-    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；check 对照基线做静态结构检查与差异汇总。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
+    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；rows 列出各行起始列、列数与起始步号（1 起）；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；add-network 按同构行模板新增一条网络：克隆 templateRow 行插到 insertAfterRow 之后（默认 END 前），同步更新行表步号与头部已用格子字节数，可只在新增行内换格、可同时写批注；check 对照基线做静态结构检查与差异汇总。不支持在已有行内插列/删列、移动或删除行、改头部其它字段。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['list', 'set-comment', 'patch-records', 'check'], description: '操作类型' },
+        action: { type: 'string', enum: ['list', 'rows', 'set-comment', 'patch-records', 'add-network', 'check'], description: '操作类型' },
         file: { type: 'string', description: '目标 .dvp 路径（write 动作时为原件/只读输入）' },
-        output: { type: 'string', description: 'set-comment／patch-records 必填：输出的新 .dvp，必须不等于 file' },
-        updates: { type: 'object', additionalProperties: { type: 'string' }, description: 'set-comment：{地址: 批注文本}，如 {"D100":"延时设定"}；文本单行且 GBK 可编码，空串删除已有地址批注' },
+        output: { type: 'string', description: 'set-comment／patch-records／add-network 必填：输出的新 .dvp，必须不等于 file' },
+        updates: { type: 'object', additionalProperties: { type: 'string' }, description: 'set-comment／add-network：{地址: 批注文本}，如 {"D100":"延时设定"}；文本单行且 GBK 可编码，空串删除已有地址批注' },
         changes: {
           type: 'array',
           description: 'patch-records：等长 5 字节记录替换列表；from/to 为10位hex，expect 为调用方核对后的精确命中数',
@@ -4380,6 +4710,18 @@ async function runOpenProbe(ctx, exec, { abs, exe, profile, timeoutMs, tmpPrefix
           },
         },
         baseline: { type: 'string', description: 'check 必填：改动前基线 .dvp 路径（只读）' },
+        templateRow: { type: 'integer', minimum: 1, description: 'add-network 必填：模板行号（1 起，先用 action=rows 查看本工程各行）；该行必须是非 END 行，新增行逐字节复制它' },
+        insertAfterRow: { type: 'integer', minimum: 1, description: 'add-network 可选：插在第几行之后（1 起）；缺省插在 END 行之前（即最后业务行之后）' },
+        replacements: {
+          type: 'array',
+          description: 'add-network 可选：只在新增行内做的等长 5 字节换格（模板行原件不动）；from/to 10位hex，expect 为新增行内精确命中数',
+          items: {
+            type: 'object',
+            properties: { from: { type: 'string' }, to: { type: 'string' }, expect: { type: 'integer', minimum: 1 } },
+            required: ['from', 'to', 'expect'],
+            additionalProperties: false,
+          },
+        },
       },
       required: ['action', 'file'],
       additionalProperties: false,

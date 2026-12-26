@@ -3,11 +3,15 @@
 
 支持：
   info    只读：定位文件头里的已用格子字节数、格子列数、行表、Device Comment 数。
+  rows    只读：列出各行起始列、列数、起始步号与步数（行号从 1 起，供 add-network 选模板/插入点）。
   comments 读写 Device Comment：GBK 明文 `地址$&批注` 行；只重建这段文字。
   patch   等长替换程序格子里的 5 字节记录，必须给精确旧/新记录与预期命中数。
+  add-net 按本工程同构行模板新增一条网络：克隆一行插到指定行之后（默认 END 前），
+          更新头部已用格子字节数与行表步号；可只在新行内换 5 字节格，可同时改批注。
   check   只读静态复核：基线 vs 改后，检查格式不变量并汇总实际差异。
 
-边界：本工具只改指定文字或等长记录，不负责编译、不判断梯形图语义；
+边界：本工具只改指定文字、等长记录或按同构模板新增行，不支持在已有行内插列/删列、
+移动/删除行或改其它头部字段；不负责编译、不判断梯形图语义；
 改后能否被 WPLSoft 打开用 plc-hidden-open（隐藏窗口）实开验证；编译、运行由用户确认。
 """
 import argparse
@@ -189,10 +193,8 @@ def _insert_comment(lines, addr, text):
     lines.insert(same[-1][0] + 1, addr + "$&" + text)
 
 
-def set_comments(src, out, updates):
-    data = Path(src).read_bytes()
-    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(out)):
-        raise DvpError("输出路径不能等于输入；本工具只写新文件")
+def apply_comment_updates(data, updates):
+    """在给定字节上重建设备批注段，返回 (新字节, 新增, 改写, 删除)；其余字节逐字节不动。"""
     s, e, lines = parse_comment_block(data)
     if not isinstance(updates, dict) or not updates:
         raise DvpError("updates 必须是非空对象 {地址: 批注}")
@@ -240,6 +242,14 @@ def set_comments(src, out, updates):
     assert new_data[:s] == data[:s] and new_data[len(new_data) - (len(data) - e):] == data[e:]
     # 改写后的文件也要能通过结构解析（注释区长度已变）
     layout(new_data)
+    return new_data, added, changed, removed
+
+
+def set_comments(src, out, updates):
+    data = Path(src).read_bytes()
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(out)):
+        raise DvpError("输出路径不能等于输入；本工具只写新文件")
+    new_data, added, changed, removed = apply_comment_updates(data, updates)
     Path(out).write_bytes(new_data)
     print("输出:", out, "长度:", len(new_data), "SHA256:", sha(new_data))
     print("批注新增 %d 条，改写 %d 条，删除 %d 条；程序区/头部/尾部逐字节未动。" % (added, changed, removed))
@@ -292,6 +302,148 @@ def patch_records(src, out, changes):
     for old, new in mp.items():
         print("  %s -> %s：命中%d条" % (old.hex(), new.hex(), hits[old]))
     print("只改了程序格子内指定的等长记录；是否保持逻辑/可编译以 WPLSoft 实开或编译为准。")
+
+
+def _row_spans(L):
+    """返回 [(起始列, 列数, 起始步, 步数或 None)]，不含哨兵；最后一行是 END 行。"""
+    entries = L["entries"]
+    if entries is None:
+        raise DvpError("该保存变体的行表编码未识别，不做行级修改")
+    real = entries[:-1]
+    out = []
+    for i, (c, st) in enumerate(real):
+        nxt_col, nxt_step = (real[i + 1] if i + 1 < len(real) else entries[-1])
+        step_len = (nxt_step - st) if i + 1 < len(real) else None
+        out.append((c, nxt_col - c, st, step_len))
+    return out
+
+
+def _is_end_row(data, L, row):
+    c, n, _, _ = row
+    base = L["base"]
+    raw = data[base + c * 60:base + (c + n) * 60]
+    cells = [raw[i:i + 5] for i in range(0, len(raw), 5)]
+    return b"\x42\x00\x0f\x00\x00" in cells  # 42000f0000 = END
+
+
+def cmd_rows(args):
+    data = Path(args.file).read_bytes()
+    L = layout(data)
+    if L["entries"] is None:
+        print("行表: 未识别此保存变体的行表编码（不猜、不做行级修改）。")
+        return
+    spans = _row_spans(L)
+    print("行数: %d（含最后一行 END；行号从 1 起）" % len(spans))
+    for i, (c, n, st, sl) in enumerate(spans):
+        note = " END行" if i == len(spans) - 1 and _is_end_row(data, L, (c, n, st, sl)) else ""
+        print("行%d: 起始列=%d 列数=%d 起始步=%d 步数=%s%s"
+              % (i + 1, c, n, st, "END" if sl is None else sl, note))
+
+
+def add_network(src, out, template_row, insert_after_row=None, replacements=None, updates=None):
+    """按同构行模板新增一条网络：克隆一行在插入点前插入一列块，更新头部已用格子字节数与行表。
+
+    - template_row 1 起，必须是非 END 行；新行逐字节复制模板行（可先用 replacements 在新行内换 5 字节格）。
+    - insert_after_row 1 起；默认插在 END 行之前（即最后业务行之后）。
+    - 新行步数=模板行步数（模板起始步与下一行起始步之差）；其后各行步号同加该差值；哨兵步号是容量标记不改。
+    """
+    data = Path(src).read_bytes()
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(out)):
+        raise DvpError("输出路径不能等于输入；本工具只写新文件")
+    L = layout(data)
+    entries = L["entries"]
+    if entries is None:
+        raise DvpError("该保存变体的行表编码未识别：不做行级增改（不能用 add-network）")
+    spans = _row_spans(L)
+    nrows = len(spans)
+    end_idx = nrows - 1
+    if not _is_end_row(data, L, spans[end_idx]):
+        raise DvpError("最后一行不是 END 行（找不到 END 记录）：不猜插入点，拒绝新增")
+    if not isinstance(template_row, int) or template_row < 1 or template_row > nrows:
+        raise DvpError("template_row 必须是 1..%d 的整数" % nrows)
+    t_idx = template_row - 1
+    if t_idx == end_idx:
+        raise DvpError("template_row 不能是 END 行")
+    if insert_after_row is None:
+        insert_after_row = end_idx  # 1 起行号：END 行的前一行
+    if not isinstance(insert_after_row, int) or insert_after_row < 1 or insert_after_row > end_idx:
+        raise DvpError("insert_after_row 必须是 1..%d 的整数（不能插到 END 行之后）" % end_idx)
+    insert_idx = insert_after_row  # 行号 → entries 下标（插入点之后那一行）
+    tcol, tlen, tstep, tstep_len = spans[t_idx]
+    if not tstep_len or tstep_len <= 0:
+        raise DvpError("模板行步数无法从行表得出（需要下一真实行的起始步）")
+    delta = tstep_len
+    k = tlen
+    base = L["base"]
+    grid_bytes = L["grid_bytes"]
+    pcol = entries[insert_idx][0]
+    insert_step = entries[insert_idx][1]
+    raw = bytearray(data[base + tcol * 60:base + (tcol + k) * 60])
+    if replacements:
+        if not isinstance(replacements, list) or not replacements:
+            raise DvpError("replacements 必须是非空数组")
+        mp = {}
+        for j, ch in enumerate(replacements):
+            try:
+                old = bytes.fromhex(ch["from"].replace(" ", ""))
+                new = bytes.fromhex(ch["to"].replace(" ", ""))
+            except Exception:
+                raise DvpError("replacements[%d]: from/to 必须是 10 位十六进制（5字节）" % j)
+            if len(old) != CELL or len(new) != CELL or old == new:
+                raise DvpError("replacements[%d]: 需要不同的等长 5 字节旧/新记录" % j)
+            if old in mp:
+                raise DvpError("replacements[%d]: from 重复" % j)
+            exp = ch.get("expect")
+            if not isinstance(exp, int) or exp <= 0:
+                raise DvpError("replacements[%d]: expect 必须是正整数（模板行内精确命中数）" % j)
+            mp[old] = (new, exp)
+        hits = {old: 0 for old in mp}
+        for off in range(0, len(raw), CELL):
+            rec = bytes(raw[off:off + CELL])
+            if rec in mp:
+                raw[off:off + CELL] = mp[rec][0]
+                hits[rec] += 1
+        bad = [(o.hex(), hits[o], mp[o][1]) for o in mp if hits[o] != mp[o][1]]
+        if bad:
+            raise DvpError("新行内换格命中数不符，未写文件：" + "; ".join("%s 命中%d期望%d" % x for x in bad))
+    new_entries = []
+    for i, (c, st) in enumerate(entries):
+        if i < insert_idx:
+            new_entries.append((c, st))
+        elif i == insert_idx:
+            new_entries.append((pcol, insert_step))
+            new_entries.append((c + k, st + delta))
+        elif i == len(entries) - 1:  # 哨兵：列号随格子平移，步号是容量标记不改
+            new_entries.append((c + k, st))
+        else:
+            new_entries.append((c + k, st + delta))
+    old_grid = data[base:base + grid_bytes]
+    ins_cut = pcol * 60
+    new_grid = old_grid[:ins_cut] + bytes(raw) + old_grid[ins_cut:]
+    new_grid_bytes = len(new_grid)
+    table_bytes = struct.pack("<I", len(new_entries)) + b"".join(struct.pack("<II", c, s) for c, s in new_entries)
+    tail_off = L["table_off"] + 4 + 8 * len(entries)
+    new_data = (data[:base - 5] + struct.pack("<I", new_grid_bytes) + data[base - 1:base]
+                + new_grid + data[base + grid_bytes:L["table_off"]] + table_bytes + data[tail_off:])
+    L2 = layout(new_data)
+    if L2["entries"] != new_entries or L2["grid_bytes"] != new_grid_bytes:
+        raise DvpError("内部校验失败：重建后的行表/头部不一致，未写文件")
+    added = changed = removed = 0
+    if updates:
+        new_data, added, changed, removed = apply_comment_updates(new_data, updates)
+    Path(out).write_bytes(new_data)
+    print("输出:", out, "长度:", len(new_data), "SHA256:", sha(new_data))
+    print("新增网络：模板=行%d（起始列%d，%d列，步数%d）" % (template_row, tcol, k, delta))
+    print("插入位置：第%d行之后（新行起始列=%d，起始步=%d）" % (insert_after_row, pcol, insert_step))
+    print("行表：%d行 → %d行；已用格子字节数 %d → %d（%d列 → %d列）"
+          % (nrows, nrows + 1, grid_bytes, new_grid_bytes, grid_bytes // COL, new_grid_bytes // COL))
+    print("END 行起始列 %d → %d；END 起始步 %d → %d；哨兵步号（容量标记）不变"
+          % (entries[-2][0], entries[-2][0] + k, entries[-2][1], entries[-2][1] + delta))
+    if replacements:
+        print("新行内换格：%d 条" % len(replacements))
+    if updates:
+        print("同时改批注：新增 %d 条，改写 %d 条，删除 %d 条" % (added, changed, removed))
+    print("提示：步号由本工程行表相邻步号差推出；改后必须跑 check，再用 WPLSoft 实开/编译确认。")
 
 
 def _diff_spans(a, b, limit=12):
@@ -385,8 +537,10 @@ def main():
     p = argparse.ArgumentParser(description="Delta WPLSoft .dvp 受控直改（实验性）")
     sub = p.add_subparsers(dest="cmd", required=True)
     q = sub.add_parser("info"); q.add_argument("file"); q.set_defaults(fn=cmd_info)
+    q = sub.add_parser("rows"); q.add_argument("file"); q.set_defaults(fn=cmd_rows)
     q = sub.add_parser("comments"); q.add_argument("file"); q.add_argument("--updates-json", required=True); q.add_argument("--output", required=True); q.set_defaults(fn=lambda a: set_comments(a.file, a.output, json.loads(Path(a.updates_json).read_text(encoding="utf-8"))))
     q = sub.add_parser("patch"); q.add_argument("file"); q.add_argument("--changes-json", required=True); q.add_argument("--output", required=True); q.set_defaults(fn=lambda a: patch_records(a.file, a.output, json.loads(Path(a.changes_json).read_text(encoding="utf-8"))))
+    q = sub.add_parser("add-network"); q.add_argument("file"); q.add_argument("--output", required=True); q.add_argument("--template-row", type=int, required=True); q.add_argument("--insert-after-row", type=int, default=None); q.add_argument("--replacements-json", default=None); q.add_argument("--updates-json", default=None); q.set_defaults(fn=lambda a: add_network(a.file, a.output, a.template_row, a.insert_after_row, json.loads(Path(a.replacements_json).read_text(encoding="utf-8")) if a.replacements_json else None, json.loads(Path(a.updates_json).read_text(encoding="utf-8")) if a.updates_json else None))
     q = sub.add_parser("check"); q.add_argument("file"); q.add_argument("--baseline", required=True); q.set_defaults(fn=cmd_check)
     a = p.parse_args()
     try:

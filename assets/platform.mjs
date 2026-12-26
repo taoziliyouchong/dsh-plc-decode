@@ -13,6 +13,14 @@ export const PLATFORM_DIRS = {
   smartlib: '西门子SMART',
   cxp: '欧姆龙PLC',
   cxt: '欧姆龙PLC',
+  hmismart: '西门子HMI',
+  fsprj: '繁易HMI',
+  emtp: '威纶通HMI',
+  exob: '威纶通HMI',
+  nbp: '欧姆龙HMI',
+  mcp: '昆仑通态HMI',
+  mcgs: '昆仑通态HMI',
+  dpa: '台达HMI',
 }
 
 /**

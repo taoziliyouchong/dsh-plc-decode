@@ -16,6 +16,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { platformOf } from './platform.mjs'
 
 /* ───────── 基础 ───────── */
 function readGuarded(file) {
@@ -113,7 +114,7 @@ const [oldFile, newFile, outArg] = process.argv.slice(2)
 if (!oldFile || !newFile) { console.error('用法: node hmismart-diff.mjs <旧工程.hmismart> <新工程.hmismart> [输出目录]'); process.exit(1) }
 const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
 // 默认落工作区统一归档目录，不写工程目录（用户约定）
-const outDir = path.resolve(outArg || path.join(process.cwd(), '解码归档', path.basename(path.resolve(oldFile), path.extname(oldFile)), 'HMI差异_' + stamp))
+const outDir = path.resolve(outArg || path.join(process.cwd(), '解码归档', platformOf('x.hmismart'), path.basename(path.resolve(oldFile), path.extname(oldFile)), 'HMI差异_' + stamp))
 fs.mkdirSync(outDir, { recursive: true })
 
 const A = probe(path.resolve(oldFile))

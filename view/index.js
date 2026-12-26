@@ -27,6 +27,12 @@ import { ADDRESS_INDEX_NAME, QUICKREAD_NAME, buildCodesysQuickRead, buildQuickRe
 /** 本插件客户端与宿主共用的路由前缀。 */
 const API_PREFIX = '/dsh-plc-decode/api'
 
+/** 解码归档根：默认 解码归档，随插件配置 archiveDir 变（相对工作区或绝对路径）。 */
+let ARCHIVE_ROOT = DECODE_ROOT
+function archiveRootOf(root) {
+  return isAbsolute(ARCHIVE_ROOT) ? ARCHIVE_ROOT : join(root, ARCHIVE_ROOT)
+}
+
 /** 解码脚本（插件自带）。 */
 const DECODE_SCRIPT = fileURLToPath(new URL('../assets/codesys-tools/read_project.py', import.meta.url))
 
@@ -191,7 +197,7 @@ function handleProjects(ctx, url, res) {
     sendJson(res, 200, { ok: true, root: null, rootLabel: null, stamp: 0, projects: [], reason: '没有可用的工作区目录' })
     return
   }
-  const scan = scanWorkspace(root)
+  const scan = scanWorkspace(root, archiveRootOf(root))
   sendJson(res, 200, {
     ok: true,
     root,
@@ -219,7 +225,7 @@ function handleProject(ctx, url, res) {
     sendJson(res, 404, { ok: false, error: '没有可用的工作区目录' })
     return
   }
-  const scan = scanWorkspace(root)
+  const scan = scanWorkspace(root, archiveRootOf(root))
   const project = findProject(scan, url.searchParams.get('id') || '')
   if (project === undefined) {
     sendJson(res, 404, { ok: false, error: '工作区里没有这个工程的解码产物' })
@@ -255,7 +261,7 @@ function handleUnit(ctx, url, res) {
     sendJson(res, 404, { ok: false, error: '没有可用的工作区目录' })
     return
   }
-  const scan = scanWorkspace(root)
+  const scan = scanWorkspace(root, archiveRootOf(root))
   const project = findProject(scan, url.searchParams.get('id') || '')
   if (project === undefined) {
     sendJson(res, 404, { ok: false, error: '工作区里没有这个工程的解码产物' })
@@ -372,7 +378,7 @@ function archiveDirOf(projectPath, root) {
   } catch (_missing) {
     /* 读不到目录就退回文件名 */
   }
-  return { name, out: join(root, DECODE_ROOT, platformOf(projectPath), name) }
+  return { name, out: join(archiveRootOf(root), platformOf(projectPath), name) }
 }
 
 /**
@@ -382,14 +388,15 @@ function archiveDirOf(projectPath, root) {
  * @param {string} outDir - 产物目录。
  * @returns {Promise<{ ok: boolean, text: string }>} 结果与输出。
  */
-async function runDecode(ctx, projectPath, outDir, isDvp = false) {
+async function runDecode(ctx, projectPath, outDir, isDvp = false, root = '') {
   const shell = service(ctx, 'shell')
   if (shell === undefined || typeof shell.execute !== 'function' || typeof shell.resolve !== 'function') {
     return { ok: false, text: '宿主没有 shell 服务，这一页解不了码' }
   }
+  const midEnv = root ? `$env:PLCDECODE_MIDDLE_DIR=${psq(join(root, '_中间文件'))}; ` : ''
   const command = isDvp
-    ? `$env:PYTHONIOENCODING='utf-8'; & python ${psq(DVP_DECODE)} ${psq(projectPath)} -o ${psq(outDir)}`
-    : `$env:PYTHONIOENCODING='utf-8'; & python ${psq(DECODE_SCRIPT)} ${psq(projectPath)} ${psq(outDir)}`
+    ? `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& python -B ${psq(DVP_DECODE)} ${psq(projectPath)} -o ${psq(outDir)}`
+    : `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& python -B ${psq(DECODE_SCRIPT)} ${psq(projectPath)} ${psq(outDir)}`
   let spec
   try {
     spec = shell.resolve({ command, workdir: dirname(projectPath), timeoutMs: 180_000 })
@@ -437,7 +444,7 @@ async function runShell(ctx, command, workdir) {
  */
 export async function buildSpeedView(ctx, projectPath, outDir) {
   const workdir = dirname(projectPath)
-  const nets = await runShell(ctx, `$env:PYTHONIOENCODING='utf-8'; & python ${psq(DVP_TOOLS)} nets ${psq(projectPath)}`, workdir)
+  const nets = await runShell(ctx, `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; & python -B ${psq(DVP_TOOLS)} nets ${psq(projectPath)}`, workdir)
   if (!nets.ok) return { ok: false, text: `网络明细失败：${nets.text}` }
 
   const netsFile = join(outDir, '.nets.tmp.md')
@@ -774,7 +781,7 @@ function handleDecode(ctx, url, res) {
     sendJson(res, 200, { ok: false, error: '速览还没生成；自动打开不会触发解码', reused: false })
     return
   }
-  runDecode(ctx, projectPath, target.out, isDvp).then(async (result) => {
+  runDecode(ctx, projectPath, target.out, isDvp, root).then(async (result) => {
     if (!result.ok) {
       sendJson(res, 500, { ok: false, error: result.text })
       return
@@ -817,7 +824,8 @@ function handleDecode(ctx, url, res) {
  * @param {object} ctx - 插件上下文。
  * @returns {void}
  */
-export function apply(ctx) {
+export function apply(ctx, cfg = {}) {
+  if (typeof cfg.archiveDir === 'string' && cfg.archiveDir.trim()) ARCHIVE_ROOT = cfg.archiveDir.trim()
   /**
    * 在指定上下文上挂路由（生命周期跟着那个上下文）。
    * @param {object} scoped - 持有 webServer 的上下文。

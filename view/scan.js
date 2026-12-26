@@ -38,7 +38,9 @@ const scanCache = new Map()
  * @returns {void}
  */
 export function invalidateScan(root) {
-  scanCache.delete(root)
+  for (const key of [...scanCache.keys()]) {
+    if (key === root || key.startsWith(root + '|')) scanCache.delete(key)
+  }
 }
 
 /** `${runPath}|${time}` → 解析结果 */
@@ -151,11 +153,12 @@ function currentOf(runs) {
  * @param {string} root - 会话工作区绝对路径。
  * @returns {{ root: string, stamp: number, projects: object[] }} 扫描结果；stamp 用于「文件变了没有」。
  */
-export function scanWorkspace(root) {
-  const cached = scanCache.get(root)
+export function scanWorkspace(root, archiveRootArg) {
+  const decodeRoot = archiveRootArg || join(root, DECODE_ROOT)
+  const cacheKey = `${root}|${decodeRoot}`
+  const cached = scanCache.get(cacheKey)
   if (cached !== undefined && Date.now() - cached.at < SCAN_TTL_MS) return cached.value
 
-  const decodeRoot = join(root, DECODE_ROOT)
   /** 工程名 → { dir: string, runs: object[] } */
   const byName = new Map()
 
@@ -194,7 +197,7 @@ export function scanWorkspace(root) {
   projects.sort((x, y) => (y.time - x.time) || x.id.localeCompare(y.id, 'zh'))
 
   const value = { root, stamp, projects }
-  scanCache.set(root, { at: Date.now(), value })
+  scanCache.set(cacheKey, { at: Date.now(), value })
   return value
 }
 

@@ -188,7 +188,8 @@ def main():
         return
     base = os.path.basename(src)
     stem = os.path.splitext(base)[0]
-    shot_base = os.path.join(tempfile.gettempdir(), 'dsh-hmi-hidden-open')
+    mid = os.environ.get('PLCDECODE_MIDDLE_DIR')
+    shot_base = os.path.join(mid, 'hmi-hidden-open') if mid else os.path.join(tempfile.gettempdir(), 'dsh-hmi-hidden-open')
     H.cleanup_old(shot_base)
     shot_dir = os.path.join(shot_base, '%s-%s-%d' % (kind, time.strftime('%Y%m%d-%H%M%S'), os.getpid()))
     os.makedirs(shot_dir, exist_ok=True)

@@ -13,13 +13,14 @@
  *   ⑤ 欧姆龙 NB-Designer `.nbp` 与昆仑通态 MCGS `.mcp`·`.mcgs`
  *      —— XML 直读 / Access 库直读：画面、控件、变量、报警。
  *
- * 只读源工程；产物按各自约定落 「<工作区>\解码归档\<工程名>\HMI解码\」或「<工程目录>\解码归档\」。
+ * 只读源工程；产物统一落「<工作区>\解码归档\<平台层>\<工程名>\HMI解码\」，中间文件落工作区 `_中间文件\`（用完即删）。
  */
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { BUNDLED_SKILL_RANK } from '@deepseek-ai/dsh-skill'
+import { platformOf } from './assets/platform.mjs'
 
 
 const PY = 'python'
@@ -45,9 +46,19 @@ function sessionBase(agent) {
   return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd()
 }
 
-/** 解码产物默认归档目录：<工作区>\解码归档\<工程文件名>\ */
+/** 解码产物归档根与 Python 执行器：由主入口注入（与 PLC 侧共用 archiveDir 配置与解释器发现）。 */
+let archiveRootPath = (base) => join(base || process.cwd(), '解码归档')
+let pyRunner = null
+
+/** 解码产物默认归档目录：<归档根>\<平台层>\<工程名>\ */
 function defaultArchiveDir(file, base) {
-  return join(base || process.cwd(), '解码归档', basename(file, extname(file)))
+  return join(archiveRootPath(base), platformOf(file), basename(file, extname(file)))
+}
+
+function stampNow() {
+  const d = new Date()
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
 }
 
 /** 把命令名后的原始输入按 shell 引号规则切成参数（支持带空格路径）。 */
@@ -213,9 +224,9 @@ async function decodeHmismart(ctx, file, outDir, base, signal, exec) {
 /** 两份 .hmismart 的差异报告（脚本自己决定落盘位置）。 */
 async function diffHmismart(ctx, oldAbs, newAbs, outDirArg, agent, signal) {
   const script = join(ASSETS_DIR, 'hmismart-diff.mjs')
-  const argv = [oldAbs, newAbs]
-  if (outDirArg) argv.push(outDirArg)
-  const out = await runNode(ctx, script, argv, sessionBase(agent), signal, { agent })
+  const base = sessionBase(agent)
+  const outDir = outDirArg || join(archiveRootPath(base), platformOf('x.hmismart'), basename(oldAbs, extname(oldAbs)), 'HMI差异_' + stampNow())
+  const out = await runNode(ctx, script, [oldAbs, newAbs, outDir], base, signal, { agent })
   return `${out}\n下一步: 读报告「1. 起始画面配置」一节——两份值不同即改动点；指向「已删除」的画面会导致重启跳到别的画面。`
 }
 
@@ -224,7 +235,8 @@ async function diffHmismart(ctx, oldAbs, newAbs, outDirArg, agent, signal) {
 /** 跑任意本插件自带的 Python 脚本（argv 走 shell 引号）。 */
 async function runPyFile(ctx, script, argv, workdir, signal, exec) {
   if (!existsSync(script)) throw new Error(`插件资源缺失: ${script}`)
-  const { out, err, exitCode } = await runShell(ctx, `$env:PYTHONIOENCODING='utf-8'; & ${PY} ${psq(script)} ${argv.map(psq).join(' ')}`, workdir, signal, exec)
+  if (typeof pyRunner === 'function') return await pyRunner(ctx, script, argv, workdir, signal, exec)
+  const { out, err, exitCode } = await runShell(ctx, `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; & ${PY} -B ${psq(script)} ${argv.map(psq).join(' ')}`, workdir, signal, exec)
   if (exitCode !== 0) throw new Error(`脚本退出码 ${exitCode}\n${err || out || '(无输出)'}`)
   return out
 }
@@ -232,7 +244,7 @@ async function runPyFile(ctx, script, argv, workdir, signal, exec) {
 /** FStudio 出结构化表：读 HMI\System\fs2.s3db（SQLite），写 画面/控件/变量 tsv。 */
 async function decodeFstudio(ctx, fileOrDir, outDirArg, exec) {
   const proj = requireFstudio(fileOrDir)
-  const target = outDirArg ? resolve(outDirArg) : join(proj, '解码归档')
+  const target = outDirArg ? resolve(outDirArg) : join(archiveRootPath(sessionBase(exec?.agent)), platformOf('x.fsprj'), basename(proj), 'HMI解码')
   mkdirSync(target, { recursive: true })
   const out = await runPyFile(ctx, SCRIPT_FSTUDIO_TABLES, [proj, target], sessionBase(exec?.agent), exec?.signal, exec)
   return { text: out, target }
@@ -286,7 +298,9 @@ const TEXT_OUTPUT = {
   render: (_args, value) => [{ type: 'text', text: value.text }],
 }
 
-export function registerHmi(ctx) {
+export function registerHmi(ctx, opts = {}) {
+  if (typeof opts.archiveRootPath === 'function') archiveRootPath = opts.archiveRootPath
+  if (typeof opts.runPyAbs === 'function') pyRunner = opts.runPyAbs
   // ── 工具一：触摸屏工程统一入口（.hmismart 解码 / FStudio 画面·控件·地址表）──
   ctx.tools.register({
     name: 'hmi-decode',
@@ -295,7 +309,7 @@ export function registerHmi(ctx) {
       type: 'object',
       properties: {
         file: { type: 'string', description: '触摸屏工程：.hmismart，或 .fsprj / FStudio 工程目录（含 HMI\\Frame 的那一层），或 .nbp / .mcp / .mcgs / .emtp / .exob / .dpa。' },
-        outDir: { type: 'string', description: '可选：输出目录；缺省 .hmismart 与其余格式写工作区「解码归档\\<工程文件名>\\HMI解码\\」，FStudio 写 <工程目录>\\解码归档\\。' },
+        outDir: { type: 'string', description: '可选：输出目录；缺省写工作区「解码归档\\<平台层>\\<工程文件名>\\HMI解码\\」（FStudio 用工程目录名，同样在解码归档下）。' },
       },
       required: ['file'],
       additionalProperties: false,
@@ -346,7 +360,7 @@ export function registerHmi(ctx) {
       properties: {
         old: { type: 'string', description: '旧工程 .hmismart 路径（绝对或相对当前工作目录）。' },
         new: { type: 'string', description: '新工程 .hmismart 路径。' },
-        outDir: { type: 'string', description: '可选：报告输出目录；缺省写工作区「解码归档\\<旧工程名>\\HMI差异_<时间戳>\\」。' },
+        outDir: { type: 'string', description: '可选：报告输出目录；缺省写工作区「解码归档\\西门子HMI\\<旧工程名>\\HMI差异_<时间戳>\\」。' },
       },
       required: ['old', 'new'],
       additionalProperties: false,
@@ -373,7 +387,7 @@ export function registerHmi(ctx) {
       type: 'object',
       properties: {
         file: { type: 'string', description: 'EBpro 工程 .emtp 路径 / 编译产物 .exob 路径 / 工程目录（给 .emtp 或目录时自动找同名 .exob）。' },
-        outDir: { type: 'string', description: '可选：输出目录；缺省写工作区「解码归档\\<工程文件名>\\HMI解码\\」。' },
+        outDir: { type: 'string', description: '可选：输出目录；缺省写工作区「解码归档\\威纶通HMI\\<工程文件名>\\HMI解码\\」。' },
         exob: { type: 'string', description: '可选：显式指定编译产物 .exob（与 file 不同名时用）。' },
       },
       required: ['file'],
