@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url'
 
 import { apply, inject, name as pluginName } from '../index.js'
 
-const EXPECTED_TOOLS = 31
+const EXPECTED_TOOLS = 34
 const EXPECTED_COMMANDS = 23
 
 let failed = 0
@@ -29,6 +29,8 @@ const INDEX_FILES = {
   dvp: '00-索引.md',
   smart: '00-目录.md',
   smartlib: '00-目录.md',
+  'omron-cxp': '00-索引.md',
+  'omron-cxt': '00-索引.md',
 }
 
 /**
@@ -139,6 +141,15 @@ function checkRegistrations() {
   for (const name of DVP_TOOLS) {
     if (!tools.has(name)) fail(`缺 DVP 专项工具 ${name}`)
   }
+  // 触摸屏文本修改工具必须全在：三个屏型各一个入口。
+  const HMI_EDIT_TOOLS = ['fstudio-edit', 'wincc-edit', 'ebpro-edit']
+  for (const name of HMI_EDIT_TOOLS) {
+    if (!tools.has(name)) fail(`缺 HMI 文本修改工具 ${name}`)
+  }
+  // 欧姆龙解码模块必须可加载
+  for (const rel of ['assets/omron/cxp-codec.mjs', 'assets/omron/cxt-parser.mjs', 'assets/omron/instruction-ref.mjs', 'assets/omron/omron-decode.mjs']) {
+    if (!existsSync(join(dirname(fileURLToPath(import.meta.url)), '..', rel))) fail(`缺欧姆龙模块 ${rel}`)
+  }
   if (!failed) pass('各工具 execute / description / 参数 schema')
 
   for (const [cmdName, cmd] of commands) {
@@ -173,7 +184,7 @@ async function checkDecode(fileArg) {
   try {
     const value = await tools.get('plc-decode').execute({ file: fileArg, outDir }, {})
     const seconds = ((Date.now() - started) / 1000).toFixed(1)
-    const kind = /类型: (\w+)/.exec(value?.text ?? '')?.[1]
+    const kind = /类型: ([\w-]+)/.exec(value?.text ?? '')?.[1]
       ?? (fileArg.toLowerCase().endsWith('.smartlib') ? 'smartlib' : fileArg.toLowerCase().endsWith('.smart') ? 'smart' : fileArg.toLowerCase().endsWith('.dvp') ? 'dvp' : 'project')
     const index = join(outDir, INDEX_FILES[kind] ?? '00-索引.md')
     if (existsSync(index)) pass(`解码 ${fileArg}（${kind}，${seconds}s），产物入口 ${INDEX_FILES[kind]}`)

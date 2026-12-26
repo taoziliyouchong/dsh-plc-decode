@@ -12,9 +12,9 @@
 - **台达 WPLSoft `.dvp`（设备批注与等长记录）**：工具 `dvp-edit` 改 GBK 设备批注（变量名、注释），或按精确命中数等长替换程序格子里的 5 字节记录（同型寄存器、位、常数换址）；改后静态复核差异。
 - **西门子 S7-200 SMART `.smart`（变量标签、批注、LAD 程序段）**：工具 `smart-edit` 四类受控动作——写段落批注、给未命名 VW 新增变量标签、改已有 LAD 网络（插入串联常闭触点、改整数常量实参）、在 POU 末尾新增程序段（克隆已有网络，或按原生模板合成单行「串联触点 ＋ SET/RESET 线圈」rung）；写后自动解压回读、重解析并核对未改区域。
 
-另外，台达 DIAScreen `.dpa` 的已有控件变量地址可用 `dpa-edit` 改到新文件并做地址体检；同一插件行也承接触摸屏（HMI）工程：画面、控件、变量与地址，威纶通 EasyBuilder Pro 读编译产物解出画面、文字对象、报警事件与文字库，台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
+另外，台达 DIAScreen `.dpa` 的已有控件变量地址可用 `dpa-edit` 改到新文件并做地址体检；触摸屏文本也能改：`fstudio-edit`／`wincc-edit`／`ebpro-edit` 分别处理 FStudio 元件文字与文本库表、WinCC 项目文本导出表与 EBpro `.lbl` 文字标签库（见「改程序（修改侧）」）。同一插件行也承接触摸屏（HMI）工程解码：画面、控件、变量与地址，威纶通 EasyBuilder Pro 读编译产物解出画面、文字对象、报警事件与文字库，台达 DIAScreen 工程解出画面、元件、地址、文字、图片库与内嵌 SQLite 库。
 
-**默认只读，修改受控**：解码、对比、体检都不改动原文件；三类修改与 `.dpa` 地址直改只读写文件，不启动、不关闭任何工程软件，输出路径不能等于原件。规则、判据、参考实现与专用工具随包提供，改什么由你决定——改前自留备份，改完体检，能不能被软件打开或编译仍要人在可见界面打开确认。无头（`--noUI`）脚本接口只用于读取诊断；未开放的改动不做承诺（见「已知边界」）。
+**默认只读，修改受控**：解码、对比、体检都不改动原文件；程序直改、`.dpa` 地址直改与触摸屏文本回写都只用文件级读写，不启动、不关闭任何工程软件；输出默认写到新文件、原件保留（EBpro 文字标签库就地写回须显式开启并自动留 `.bak`）。规则、判据、参考实现与专用工具随包提供，改什么由你决定——改前自留备份，改完体检，能不能被软件打开或编译仍要人在可见界面打开确认。无头（`--noUI`）脚本接口只用于读取诊断；未开放的改动不做承诺（见「已知边界」）。
 
 ## 支持的工程文件
 
@@ -24,8 +24,11 @@
 | `57 01 01 00` | 台达 WPLSoft / ISPSoft `.dvp` | 自带 Python 脚本：文件结构 / 段落注释 / 设备注释 / 指令表反汇编 → 语义索引 |
 | `53 48 33 00`（SH3） | 西门子 S7-200 SMART `.smart` 工程 | 内嵌 Node 解码器：块 / 指令记录 / 操作数 / 用户与系统符号表 → 语义索引 |
 | `44 45 4D 00`（DEM） | 西门子 S7-200 SMART `.smartlib` 库 | 内嵌 Node 解码器：库变量与注释流 |
+| 文本首行 `CXProgVer:="…"` 且带 `ResourceCount:=`；或 PKWARE DCL 头（首字节 0/1、次字节 4/5/6）解出同种文本 | 欧姆龙 CX-Programmer `.cxp` / `.cxt` | 内嵌 Node 解码器：PKWARE DCL 解压 + 原生文本解析 → 报告 / 速读 / 变量表 / 指令表 / 助记符参考 / 记录 |
 
 > 雷赛（Leadshine）用 LeadSysStudio 保存的 `.project` 与 CoDeSys 同格式，走同一条解码链：ST 源码导出到 `pous/<POU>.txt`，可用 `/codesys-check` 做等价编译校验（结构体成员、数组下标、调用存在性、地址唯一、未声明符号）。
+
+欧姆龙分支为纯 Node 实现，不依赖 Python：`.cxp` 是 PKWARE DCL（implode）压缩流，解压得到 CX-Programmer 原生文本工程（首行 `CXProgVer:="1.x"`）；`.cxt` 是未压缩的同种文本。逐梯级照录原文助记符（`@` 上升、`%` 下降前缀原样保留），变量表补注释；系统密码值不输出、解压文本副本中遮蔽。源变量表里同一地址若有多条注释记录，`变量表.tsv` 逐行照录，操作数与报告中的注释按原文顺序全部保留（不同注释用「／」分隔），报告第三节列出这些地址。不还原梯形图图形或串并联画法，不做指令语义推断，不改动原件。助记符参考表随包离线保存（`assets/omron/ref/`），解码时按现役词表核对每个助记符的词汇归属，旧 SYSWIN 表仅作兼容参考；查询用 `node assets/omron/instruction-ref.mjs stats | lookup <助记符...> | list [前缀]`。
 
 ### 触摸屏（HMI）工程
 
@@ -47,6 +50,7 @@
 - 解码 `.smart` / `.smartlib` 不需要 Python；
 - `.hmismart` 数据库直读需要本机有 SQL Server LocalDB（WinCC flexible SMART 自带 `WINCCFLEX2022` 实例，没有时试 `MSSQLLocalDB`；都没有就退回二进制扫描）；
 - 生成「画面｜文本」Excel 需要 Python 的 `openpyxl`；
+- 触摸屏文本修改工具需要 Python 3.9+ 与 `openpyxl`；`.xls` 文件另需 `xlrd`／`xlwt`，WinCC `.xls` 读写可能还需本机 Excel 或 LibreOffice Kit（环境变量 `WINCC_LO_KIT`／`WINCC_LO_NODE` 指定 cli.js 与 node）；
 - 要求 DSH >= 0.3.0-rc.2。
 
 从 GitHub 安装：
@@ -63,7 +67,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 | 工具 | 用途 |
 |---|---|
-| `plc-decode` | 统一入口：按文件头识别四格式并分发解码，参数 `file` + 可选 `outDir`；解码后出语义索引、速读件与侧栏速览 |
+| `plc-decode` | 统一入口：按文件头/内容识别多格式并分发解码（含欧姆龙 `.cxp`/`.cxt`），参数 `file` + 可选 `outDir`；解码后出语义索引、速读件与侧栏速览 |
 | `smart-pou-structure` | 某子程序的内部结构：接口参数（L 区地址 + 类型）、盒级指令链、调用点实参 |
 | `smart-lad` | 连线还原：读 `.smart` 原生 LAD 单元，按块、按原生网络号出文字梯形图（串/并联/多分支、常开/常闭/边沿、线圈、比较与盒实参）；未校验网络明示不画 |
 | `smart-opcal` | 比较指令语法核对：拿同一工程导出的 STL 逐条比对解码器按语法算出的比较助记符 |
@@ -79,6 +83,9 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 | `hmi-decode` | 触摸屏统一入口：按文件识别 `.hmismart` / `.fsprj` / `.nbp` / `.mcp` / `.emtp` / `.exob` / `.dpa` 并解码（`.hmismart` 走数据库直读） |
 | `hmi-diff-project` | 新旧 `.hmismart` 对比：起始画面、画面表、画面名、配套文件 |
 | `ebpro-decode` | 威纶通 EasyBuilder Pro：从编译产物 `.exob` 解画面 / 文字对象 / 报警事件 / 文字库 |
+| `fstudio-edit` | 繁易 FStudio 触摸屏文本：`scan` 扫工程元件文字；`make` 出中英对照表与文本库导入表；`retag` 把已导出 TextLib 文本库表的目标语种列换成指定语言；只读 `.fsprj`，产物为新表或新文件 |
+| `wincc-edit` | 西门子 WinCC flexible/SMART 项目文本导出表：`scan` 分型出待译清单；`apply` 按映射写回目标语言列（产出可导回 `.xls`）；`check` 对照原件自检；`tw` 简转繁（台湾）。改的是 Screens／Others／Messages 导出表，不是 `.hmismart` 本体 |
+| `ebpro-edit` | 威纶通 EBpro 文字标签库 `.lbl`：`scan` 列现状；`apply` 按 TSV 映射写回目标语言槽（默认只补未译／中文残留；改已译错译须 `overwrite=true`；`inplace=true` 就地写回并自动留 `.bak`）；`check` 对照原件做结构自检。只改 `.lbl`，不改 `.emtp` 本体 |
 | `ladder-auto` | 自动出梯形图：直接读 `.smart` 原生 LAD 单元按真实行列与竖线生成文字梯形图（`block`、原生 `net`）；未校验网络明示不画 |
 | `ladder-dvp` | 台达 `.dvp` 工程 → 文字梯形图，可只出某几行 |
 | `ladder-from-stl` | 语句表（STL）→ 文字梯形图 + 每个网络的机械讲解 |
@@ -127,7 +134,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 | 技能 | 内容 |
 |---|---|
-| `plc-decode-workflow` | 解码总纲：先要导出件再啃字节、判定要配核对件、CoDeSys 两处易读错、新格式的通用流程、三种 PLC 的语义导航入口 |
+| `plc-decode-workflow` | 解码总纲：先要导出件再啃字节、判定要配核对件、CoDeSys 两处易读错、新格式的通用流程；五类识别（含欧姆龙 CX-Programmer）与各格式判据及语义导航入口 |
 | `smart-read-project-workflow` | `.smart` / `.smartlib` 的读取方法论：容器→块→指令→操作数→符号表、格式常量、引脚归属、读写判定、LAD 拓扑判读规则与边界 |
 | `delta-dvp-workflow` | `.dvp` 的解读流程、指令编码速查、语义导航与上下文查询、已知边界 |
 | `codesys-edit-workflow` | 直接改 `.project` 的方法：容器与记录容器格式、两条「先能还原才改」的判据、现成解析/重建实现、加动作对象与地址比较工具、改后体检与已知边界；含无头只读诊断、人在可见界面保存的边界 |
@@ -139,13 +146,14 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 ## 输出位置
 
-默认写到**工作区**的 `解码归档/<平台层>/<工程所在文件夹名>/`：根下按平台分一层（台达 DVP、CoDeSys、西门子 SMART、其他），平台层里再放工程。工程名用文件夹名而不是工程文件名，避免不同文件夹里的同名工程互相覆盖；同一文件夹里有多个工程文件时用 `文件夹名_工程名`。也可以在工具参数里用 `outDir` 指定。
+默认写到**工作区**的 `解码归档/<平台层>/<工程所在文件夹名>/`：根下按平台分一层（台达 DVP、雷赛 CoDeSys、西门子 SMART、欧姆龙 PLC、其他），平台层里再放工程。工程名用文件夹名而不是工程文件名，避免不同文件夹里的同名工程互相覆盖；同一文件夹里有多个工程文件时用 `文件夹名_工程名`。也可以在工具参数里用 `outDir` 指定。
 
 | 格式 | 主要产物 |
 |---|---|
 | `.project` | `00-索引.md`（先读这份）、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`pous/<对象>.txt`（可读 ST 源码）、`raw/`（原始串证据）、`工程内容报告.md`、`全部字符串.txt`、`对象表.md`、`项目树.md`、`程序速览.md` |
 | `.dvp` | `00-索引.md`、`速读.md`（语义导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`（结构 / 段落注释 / 设备注释 / 指令表）、`程序速览.md`、可选 `程序解读.md` |
 | `.smart` / `.smartlib` | `00-目录.md`（先读这份）、`程序.lad`（原生 LAD 文字梯形图，拓扑依据）、`速读.md`（地址读写导航）、`语义索引.json`、`地址索引.csv`、`解码报告.md`、`程序速览.md`、`元素记录.tsv`（原生可读块索引流）、`地址出现.tsv`（全块出现索引，只证出现）、`库调用实参.tsv`（多行库调用盒连接实参）、`符号地址.tsv`、`分析.md`、`记录.json`、`字符串全录.txt` |
+| `.cxp` / `.cxt` | `00-索引.md`（先读这份）、`速读.md`（每段每非空梯级一行）、`解码报告.md`（PLC 配置、程序结构、逐梯级助记符全文、统计核对、参考核对）、`变量表.tsv`、`指令表.tsv`、`助记符参考.tsv`、`记录.json`、`工程文本.cxt`（解压文本，系统密码值遮蔽） |
 | `.hmismart` | `HMI解码报告.md`、`00-格式说明.md`、`10-画面.tsv`、`11-元件.tsv`、`12-文本.tsv`、`13-变量.tsv`、`14-对象类型.tsv`、`15-屏上文本.tsv`、`16-地址对照.tsv`、`17-元件变量.tsv`（元件属性绑定）、`18-事件脚本引用.tsv`、`19-报警引用.tsv`、`20-调度引用.tsv`；无 LocalDB 时退回二进制扫描产物 |
 | `.fsprj` | `画面.tsv`、`控件.tsv`、`控件地址.tsv`、`变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` + 画面/控件（或变量/报警/策略）JSON |
@@ -154,7 +162,7 @@ dsh plugin --profile web add github:taoziliyouchong/dsh-plc-decode
 
 ### 语义导航怎么查
 
-三种 PLC 解码后都会生成 `速读.md`、`语义索引.json` 与 `地址索引.csv`（CoDeSys 与台达先读 `速读.md`；西门子 SMART 查地址读写看 `速读.md`、讲串并联拓扑先读 `程序.lad`）。要查某个对象、符号、地址或网络的上下文，用随包脚本查索引与源码，不必整本读报告：
+CoDeSys、台达 DVP、西门子 SMART 三种 PLC 解码后都会生成 `速读.md`、`语义索引.json` 与 `地址索引.csv`（CoDeSys 与台达先读 `速读.md`；西门子 SMART 查地址读写看 `速读.md`、讲串并联拓扑先读 `程序.lad`）；欧姆龙 `.cxp`/`.cxt` 出 `速读.md`、`指令表.tsv` 与 `助记符参考.tsv`（读法见「支持的工程文件」）。要查某个对象、符号、地址或网络的上下文，用随包脚本查索引与源码，不必整本读报告：
 
 ```sh
 python assets/codesys-tools/codesys_context.py <解码目录> --object <对象名>   # 或 --symbol / --address / --task / --list
@@ -165,6 +173,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 - CoDeSys：`pous/` 只放可读源码（`METHOD`、`ACTION` 还原为各自容器），无法可靠还原的原始串分流到 `raw/` 仅作证据；`语义索引.json` 记录对象类型、归属、调用、被调用、声明符号与读写点，`地址索引.csv` 由同一索引派生。
 - 台达 DVP：`速读.md` 每网络一行给段名、主要动作、写/读地址；完整逐条指令在 `语义索引.json`；`?名`、`?CMP(关系)` 与未识别记录仍是推断或未决。
 - 西门子 SMART：`程序.lad` 是原生 LAD 文字梯形图（拓扑、串并联与触点极性看它）；`速读.md`、`语义索引.json`、`地址索引.csv` 与 `元素记录.tsv` 只做原生已校验块的地址读写定位（不表达并联结构），块号与网络号都是工程原生编号；`地址出现.tsv` 覆盖全部块（含未校验库块）只证出现，`库调用实参.tsv` 按原生引脚标签展开多行库调用盒的连接实参；判读写用 `smart-ladder-elements`（原生已校验块判定：普通输入记读、输出记写，DataPtr 等指针输入与对不上的调用记未判；未校验块不在判定范围，另附编译记录出现）；未校验的库块／多行库盒网络在 `00-目录.md` 明示；`记录.json` 仍是原始记录索引供各分析工具按字段取。
+- 欧姆龙 CX-Programmer：按「速读 → 解码报告 → 指令表 / 助记符参考 / 变量表 / 记录」读；助记符参考表只核对词汇归属，不是数值功能码或操作数语义映射。
 - 工程改动后重新解码，旧索引过期；重新解码会清理 `pous/` 与 `raw/` 的旧缓存。
 
 ## 侧栏速览
@@ -250,12 +259,21 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 - 边界：只改批注时程序区、头部、尾结构逐字节不动；等长换格不改列数、行长与行表。格子位置参与串并联语义，不重排、不压缩空槽；比较与分支的收尾编码不凭读侧渲染互换。不同 WPLSoft 版本或机型的行表编码未识别时，工具会明说只覆盖已识别部分，不做行级修改。静态检查通过只说明结构自洽，能否打开、编译、运行由人在可见 WPLSoft 实开确认；插列、克隆行、扩 DBON／窗口仍属实验性，不由本工具承诺。
 - 规则见随包技能 `delta-dvp-edit-workflow`（点名加载）；内部脚本在 `assets/dvp-tools/dvp_edit.py`。
 
+### 触摸屏文本表与文字标签库
+
+- **繁易 FStudio**：工具 `fstudio-edit`（`scan`／`make`／`retag`）。`scan` 扫工程元件文字；`make` 出中英文对照表与文本库导入表；`retag` 只换已导出 TextLib 表的目标语种列、其余列原样保留，出可导回 xlsx。只读 `.fsprj`，不直接改工程本体；导入 FStudio 文本库后要逐元件勾「使用文本库」指向条目。
+- **西门子 WinCC**：工具 `wincc-edit`（`scan`／`apply`／`check`／`tw`）。`apply` 按映射写目标列、产出可导回 `.xls`；`check` 自检行数、键列、忽略行、中文残留、一源一译；`tw` 简转繁（台湾）。改的是 Screens／Others／Messages 导出表，不是 `.hmismart` 本体；导回 WinCC 后须保存工程。
+- **威纶通 EBpro**：工具 `ebpro-edit`（`scan`／`apply`／`check`）。`apply` 按 TSV 映射写目标语言槽（默认只补未译／中文残留；改已译错译要 `overwrite=true`；`inplace=true` 就地写回并自动留 `.bak`）；`check` 验条目数、名称、状态数、槽数、结束标记全等，源槽未动，目标槽无空无中文残留。只改 `.lbl` 文字标签库导出件，不改 `.emtp` 工程本体，厂商软件实开由人确认。
+- 脚本在 `assets/hmi-i18n/`（`fstudio_i18n.py`、`wincc_i18n.py`、`ebpro_lbl_i18n.py`、`tw_phrases.tsv`）。工具只读写表与标签库，不启动工程软件；回写后的表能否被厂商软件导入并生效由人确认。
+
 ## 已知边界
 
 - 改 `.project`：只覆盖 CoDeSys V3.5 系（含 LeadSysStudio 保存的工程）的直接改二进制；台达 `.dvp` 走 `.dvp` 修改侧，西门子 `.smart` 走 `smart-edit`。改 `A` 值、`cfg` 里除记录数以外的项、`type` 都未验证；共享字符串表不要删条目（索引一动全工程错位）；工程根对象（ProjectRoot）里的用户与密码哈希别动。`add_action.py` 只新增动作对象，不改父程序正文，父程序中的调用语句需另写。
 - 改 `.smart`：只覆盖已观察的 `SH3` 头、zlib 正文、R02.04 LAD 网络（V02.04／V02.08 保存形态）；只开放 `comment`、`add-var-label`、`edit-network`、`add-network` 四类动作；不能改已有符号、批量新增、写更长或其它数据类型的变量标签、删除触点或指令盒、多行并联手绘、生成编译 STL；自定义 `rung` 只合成单行串联的常开/常闭触点加一个 SET 或 RESET 线圈，多行并联、定时器/计数器/功能盒、普通输出线圈不在范围内。符号名与地址引用两种形态按工程自身编码写入，不混写；实际打开或编译结果由人确认。
 - 改 `.dvp`：只覆盖已识别的格子图与 `Device Comment` 结构；设备批注与等长换格之外的动作未作为通用能力提供。行表编码未识别的保存变体不做行级修改。改后静态检查不代替 WPLSoft 实开、编译或运行验证。
 - 改 `.dpa`：只改已有控件的读写地址字段；不负责新增／删除控件、改宏或改内嵌块。`dpa-decode` 的控件地址体检按读写字段格式与元件类型职责判缺地址或格式不合法（系统功能动作名如登录、改口令不算地址错误），结论是静态提示，最终以 DIAScreen 实际编译／打开为准。
+- 改触摸屏文本：覆盖 FStudio 元件文字与文本库表、WinCC 项目文本导出表（Screens／Others／Messages）、EBpro `.lbl` 文字标签库；不直接改工程本体。`.xls` 表读写依赖本机 Excel 或 LibreOffice Kit（环境变量 `WINCC_LO_KIT`／`WINCC_LO_NODE`），`fstudio-edit` 的 `.xls` 另需 `xlrd`／`xlwt`。
+- 欧姆龙 `.cxp`/`.cxt`：只做解压、原生文本解析与归档，不还原梯形图图形或串并联画法，不做指令语义推断；助记符参考表只用于核对词汇归属，不含数值功能码映射、操作数规则或语义。
 - 触摸屏工程：`.hmismart` 是 SQL Server 数据库文件，画面 / 元件 / 文本的归属链从表里 join 出来；本机没有 LocalDB 时退回二进制扫描，只能出对象名与无归属文本，拿不到画面归属。旁系 `{{GUID}}.data`（ES2RT 序列化流）仍可补变量名、控件名与绑定候选。繁易工程若没建变量，控件地址只在 `Bin\fshmi.bin` 的动作表里；昆仑通态工程需本机有 `.mcp` 样本才能验证。
 - 威纶通 EasyBuilder Pro：`.emtp` 本体压缩加密，只能读同工程的编译产物 `.exob`，表里反映的是**编译当时**的工程（工程改过要先重新编译）；编译产物只带源语言，没有译文。画面归属由对象流分段推定，表里的 x/y/w/h 是文字框度量，不是画面坐标。
 - 台达 DIAScreen：元件 `Type` / `SubType` 是控件类型码，没有对照表，按地址与文字判用途；图片是元素贴图，不是整屏截图（整屏外观要按元件坐标拼，不在解码范围）。解码通过只证明容器、记录与地址表可读，不代表 DIAScreen 能编译或下载；编译报存储类错误时先用已知可用的备份做环境对照，不据此判定文件损坏。
@@ -269,7 +287,7 @@ python assets/codesys-tools/smart_context.py <解码目录> --address <地址>  
 
 ```sh
 npm run check                 # 语法检查
-npm run smoke                 # 装载插件 + 核对注册面（工具 31 个 / 命令 23 个）
+npm run smoke                 # 装载插件 + 核对注册面（工具 34 个 / 命令 23 个）
 npm run smoke -- <工程文件>    # 额外对一个真实工程跑端到端解码，核对产物落盘
 npm run build:client          # 改过 view/entry.jsx 后重新打包侧栏界面
 npm run check:client          # 核对 view/client.js 与源码一致
@@ -279,7 +297,7 @@ npm pack --dry-run            # 看包里内容（node_modules、publish/ 不应
 ## 目录结构
 
 ```
-index.js                    插件入口：工具与命令注册、四格式分发、SMART 解码器、速读与语义索引接线
+index.js                    插件入口：工具与命令注册、多格式分发、SMART 与欧姆龙解码器、速读与语义索引接线
 hmi.js                      触摸屏解码模块（工具/命令/技能注册，由 index.js 调用）
 ladder.js                   梯形图模块（默认关闭，/ladder on；由 index.js 调用）
 assets/decode-pack.mjs      解码产物落盘（索引/目录/表格/记录；SMART 程序.lad 写原生文字图、元素记录写派生索引流，另出地址出现与库调用实参表）
@@ -291,6 +309,9 @@ assets/plc-decode-workflow.md 解码总纲（技能正文）
 assets/delta-dvp-workflow.md 台达 DVP 读取与编程辅助（技能正文）
 assets/smart-net-trace.mjs  网络轨迹脚本（由 smart-net-trace 工具调用）
 assets/dvp-quickread.mjs    三格式语义导航生成器（DVP / SMART / CoDeSys 的速读、语义索引与地址索引）
+assets/omron/               欧姆龙 CX-Programmer 解码：cxp-codec.mjs（DCL 解压）、cxt-parser.mjs（原生文本解析）、omron-decode.mjs（识别、归档与报告）、instruction-ref.mjs（助记符参考查询；ref/ 离线词表）
+assets/hmi-i18n-edit.mjs    fstudio-edit / wincc-edit / ebpro-edit 工具注册（参数校验、动作分发、结果说明）
+assets/hmi-i18n/            触摸屏文本表与文字标签库回写脚本（fstudio_i18n.py、wincc_i18n.py、ebpro_lbl_i18n.py、tw_phrases.tsv）
 assets/siemens-smart-edit.mjs  smart-edit 工具注册（参数校验、动作分发、结果说明）
 assets/siemens-smart/        .smart 直改的底层实现：smart-comment-patch.mjs、smart-var-label-add.mjs、smart-network-edit.mjs、smart-network-add.mjs、smart-lad-codec.mjs（原生 LAD 单元编解码）
 assets/smart-edit-workflow.md  .smart 直改规范（技能正文）

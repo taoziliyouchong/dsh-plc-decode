@@ -6,11 +6,13 @@
  *   - `.dvp`（57 01 01 00 头）→ 台达 WPLSoft / ISPSoft：dvp_decode.py（结构 / 注释 / 指令表）
  *   - `.smart`（SH3 头）→ 西门子 S7-200 SMART 工程：内嵌解码器（块 / 符号表 / 指令 + 操作数）
  *   - `.smartlib`（DEM 头）→ 西门子 SMART 库：内嵌解码器（库变量 + 注释流）
+ *   - `.cxp`（PKWARE DCL 压缩流）/ `.cxt`（原生文本）→ 欧姆龙 CX-Programmer：内嵌解码器（DCL 解压 + 原生文本解析 → 报告 / 速读 / 变量表 / 指令表 / 记录）
  *   - 新旧工程对比（.project 或已解码目录）→ 逻辑变化报告（区分真实变化与保存噪音）
  *
  * 实现策略：
  *   - codesys / dvp 用插件自带的 Python 脚本（assets/codesys-tools/），只依赖标准库
  *   - smart 用内嵌 Node 解码器：块级指令、操作数流、用户 + 系统符号表
+ *   - 欧姆龙用内嵌 Node 解码器：PKWARE DCL 解压 + CX-Programmer 原生文本解析
  *   - 工程版本对比用纯函数 compareDecodedDirs
  *
  * 默认只读：解码与体检都不改动工程文件。修改侧只给格式、判据与改后体检（写文件由使用者自己执行，
@@ -33,6 +35,8 @@ import { apply as applyView, buildCodesysSpeedView, buildSmartSpeedView, buildSp
 import { buildCodesysQuickRead, buildSmartQuickRead } from './assets/dvp-quickread.mjs'
 import { registerSmartEdit } from './assets/siemens-smart-edit.mjs'
 import { platformOf } from './assets/platform.mjs'
+import { detectOmronProject, decodeOmronProject } from './assets/omron/omron-decode.mjs'
+import { applyHmiI18n } from './assets/hmi-i18n-edit.mjs'
 
 export const name = 'dsh-plc-decode'
 export const inject = ['skills', 'tools', 'commands', 'shell', 'sandboxPolicy']
@@ -176,7 +180,7 @@ function defaultArchiveDir(file, base) {
   }
   const baseName = name
   try {
-    const siblings = readdirSync(dir).filter((n) => /\.(smart|smartlib|dvp|project)$/i.test(n))
+    const siblings = readdirSync(dir).filter((n) => /\.(smart|smartlib|dvp|project|cxp|cxt)$/i.test(n))
     if (siblings.length > 1) name = `${baseName}_${stem}`
   } catch { /* 读不到目录就退回文件名 */ }
   return join(archiveRootPath(base), platformOf(file), name)
@@ -294,14 +298,16 @@ function identify(file) {
   if (head.length === 4 && head[0] === 0x01 && head[1] === 0x0F && head[2] === 0x00 && head[3] === 0x00) {
     return { kind: 'hmismart', raw }
   }
+  const omron = detectOmronProject(raw)
+  if (omron) return { kind: omron.kind, raw }
   throw new Error(
     `不是可识别的 PLC 工程文件（前 4 字节: ${[...head].map(b => b.toString(16).padStart(2, '0')).join(' ')}）: ${file}\n`
-    + '支持四种: .project（CoDeSys V3.5 ZIP 容器）/ .dvp（台达）/ .smart（西门子 SMART 工程）/ .smartlib（西门子库）。\n'
+    + '支持五类: .project（CoDeSys V3.5 ZIP 容器）/ .dvp（台达）/ .smart（西门子 SMART 工程）/ .smartlib（西门子库）/ .cxp、.cxt（欧姆龙 CX-Programmer 工程）。\n'
     + '触摸屏工程（.hmismart / .fsprj）不在本插件范围——请用 HMI 解码工具。'
   )
 }
 
-// ── HMI 触摸屏工程（.hmismart / .fsprj）不在本插件范围：本插件只处理 .project / .dvp / .smart / .smartlib。 ──
+// ── HMI 触摸屏工程（.hmismart / .fsprj）不在本插件范围：本插件只处理 .project / .dvp / .smart / .smartlib / .cxp / .cxt。 ──
 
 // ───────────────────────── CodeSys / 台达（Python 脚本） ─────────────────────────
 
@@ -2960,7 +2966,7 @@ async function runDiff(ctx, oldP, newP, signal, base) {
 const SKILLS = [
   {
     name: 'plc-decode-workflow',
-    description: 'PLC 工程解码总纲：先要导出件再啃字节、按核对件定判定、CoDeSys 两处易读错、遇到新格式的通用流程。解任何 PLC 工程前先加载。',
+    description: '多品牌 PLC 工程统一解码方法论：五类识别（CoDeSys .project／台达 .dvp／西门子 .smart/.smartlib／欧姆龙 .cxp/.cxt）→ 分发解码 → 输出约定，含各格式判据与产物读法。触摸屏工程见 hmi-decode-workflow。',
     file: 'plc-decode-workflow.md',
   },
   {
@@ -3027,6 +3033,7 @@ export function apply(ctx, config = {}) {
 
   // 触摸屏（HMI）工程解码：画面/控件/变量/地址，与 PLC 侧共用同一插件行（hmi.js）。
   registerHmi(ctx)
+  applyHmiI18n(ctx)
 
   // 梯形图渲染/自动成图（ladder.js）：默认关闭，/ladder on 打开。
   applyLadder(ctx, cfg)
@@ -3034,15 +3041,15 @@ export function apply(ctx, config = {}) {
   // 右侧栏程序速览（view/）：把解码产物读成块与网络，供界面按块翻程序。只读。
   applyView(ctx, cfg)
 
-  // ── 工具一：统一入口（四格式自动识别分发）──
+  // ── 工具一：统一入口（多格式自动识别分发）──
   ctx.tools.register({
     name: 'plc-decode',
-    description: 'PLC 工程文件统一解码入口：自动识别四格式并分发解码——.project(CoDeSys/LeadSysStudio，含雷赛 ZIP)、.dvp(台达 WPLSoft/ISPSoft)、.smart(西门子 S7-200 SMART 工程)、.smartlib(西门子 SMART 库)。提供任一 PLC 工程文件、要求读取/理解/核对其中程序时调用。触摸屏工程（.hmismart/.fsprj）不在本插件范围，用 HMI 解码工具。只读，不改动工程文件。',
+    description: 'PLC 工程文件统一解码入口：自动识别五类并分发解码——.project(CoDeSys/LeadSysStudio，含雷赛 ZIP)、.dvp(台达 WPLSoft/ISPSoft)、.smart(西门子 S7-200 SMART 工程)、.smartlib(西门子 SMART 库)、.cxp/.cxt(欧姆龙 CX-Programmer 工程；.cxp 为 PKWARE DCL 压缩流，解压为 CXProgVer 文本工程)。提供任一 PLC 工程文件、要求读取/理解/核对其中程序时调用。触摸屏工程（.hmismart/.fsprj）不在本插件范围，用 HMI 解码工具。只读，不改动工程文件。',
     parameters: {
       type: 'object',
       properties: {
-        file: { type: 'string', description: 'PLC 工程文件路径（.project/.dvp/.smart/.smartlib，绝对路径或相对当前工作目录）。' },
-        outDir: { type: 'string', description: '可选：输出目录；缺省写到「<归档根>\\<工程所在文件夹名>\\」（归档根默认「解码归档」，可用插件配置 archiveDir 改，见 /plc-archive；四格式一致，不写工程目录）。' },
+        file: { type: 'string', description: 'PLC 工程文件路径（.project/.dvp/.smart/.smartlib/.cxp/.cxt，绝对路径或相对当前工作目录）。' },
+        outDir: { type: 'string', description: '可选：输出目录；缺省写到「<归档根>\\<工程所在文件夹名>\\」（归档根默认「解码归档」，可用插件配置 archiveDir 改，见 /plc-archive；各格式一致，不写工程目录）。' },
       },
       required: ['file'],
       additionalProperties: false,
@@ -3108,8 +3115,25 @@ export function apply(ctx, config = {}) {
           '这是触摸屏（HMI）工程，不在本插件的范围：\n'
           + '· .hmismart（西门子 WinCC flexible SMART）请用 HMI 解码工具\n'
           + '· .fsprj 或含 HMI\\Frame 的 FStudio 工程目录请用触摸屏工程工具\n'
-          + '本插件（plc-decode）只处理 PLC 工程：.project / .dvp / .smart / .smartlib。'
+          + '本插件（plc-decode）只处理 PLC 工程：.project / .dvp / .smart / .smartlib / .cxp / .cxt。'
         )
+      }
+      if (kind === 'omron-cxp' || kind === 'omron-cxt') {
+        const outd = outDir || defaultArchiveDir(abs, sessionBase(exec?.agent))
+        const r = decodeOmronProject(abs, outd)
+        const plc = r.model.resources[0]?.plc?.config
+        const lines = [
+          `已解码完成（类型: ${r.kind}）`,
+          `输出目录: ${r.outDir}`,
+          `格式: ${r.kind === 'omron-cxp' ? '欧姆龙 CX-Programmer .cxp（PKWARE DCL 压缩）→ CX-Programmer 文本工程' : '欧姆龙 CX-Programmer .cxt（原生文本工程）'}`,
+          `机型: ${plc?.device ?? '?'}（CPU ${plc?.cpu ?? '?'}）`,
+          `规模: ${r.stats.programs} 个程序 / ${r.stats.sections} 个段 / ${r.stats.nonEmptyRungs} 个非空梯级 / ${r.stats.instructions} 条指令；全局变量 ${r.stats.globalVariables}、局部变量 ${r.stats.localVariables}`,
+          `参考核对: 现役助记符词表命中 ${r.reference.modernMatchedDistinct}/${r.reference.distinct} 种（${r.reference.modernMatchedUses}/${r.reference.uses} 条）；旧 SYSWIN 表 ${r.reference.legacyMatchedDistinct}/${r.reference.distinct} 种（仅作旧表参考）`,
+          `源文件指纹: ${r.fingerprint.size.toLocaleString('en-US')} B / ${r.fingerprint.mtime} / SHA-256 ${r.fingerprint.sha256}`,
+          r.staleWarn,
+          `下一步: 先读 ${join(r.outDir, '速读.md')}；完整助记符在 ${join(r.outDir, '解码报告.md')}；变量看 ${join(r.outDir, '变量表.tsv')}；机器检索用 ${join(r.outDir, '指令表.tsv')}。`,
+        ].filter(Boolean)
+        return { ok: true, text: lines.join('\n') }
       }
       const result = kind === 'smart' ? decodeSmartFile(abs, outDir, sessionBase(exec?.agent)) : decodeSmartLib(abs, outDir, sessionBase(exec?.agent))
       let quickNote = ''
@@ -4252,7 +4276,7 @@ system.exit(0)
 
   ctx.commands.register({
     name: 'plc-decode',
-    description: 'PLC 工程统一解码入口（自动识别 .project/.dvp/.smart/.smartlib）',
+    description: 'PLC 工程统一解码入口（自动识别 .project/.dvp/.smart/.smartlib/.cxp/.cxt）',
     input: { hint: '<工程文件路径> [输出目录]' },
     handler: async ({ rawInput, signal, agent }) => {
       try {
@@ -4267,6 +4291,14 @@ system.exit(0)
           // 注意：原来把 dirname(abs) 当 signal 传（实参错位），且返回值取的是 smart 专用的 proceed → 显示 undefined
           const r = await decodeCodesysProject(ctx, abs, signal, undefined, outDir, sessionBase(agent))
           return ({ kind: 'success', text: `已解码完成（类型: ${kind}）\n输出目录: ${r.outd}\n${r.text}` })
+        }
+        if (kind === 'omron-cxp' || kind === 'omron-cxt') {
+          const outd = outDir || defaultArchiveDir(abs, sessionBase(agent))
+          const r = decodeOmronProject(abs, outd)
+          return ({
+            kind: 'success',
+            text: `已解码完成（类型: ${r.kind}）\n输出目录: ${r.outDir}\n${r.stats.programs} 个程序 / ${r.stats.sections} 个段 / ${r.stats.nonEmptyRungs} 个非空梯级 / ${r.stats.instructions} 条指令；全局变量 ${r.stats.globalVariables}、局部变量 ${r.stats.localVariables}\n参考核对: 现役助记符词表命中 ${r.reference.modernMatchedDistinct}/${r.reference.distinct} 种；旧 SYSWIN 表 ${r.reference.legacyMatchedDistinct}/${r.reference.distinct} 种（仅作旧表参考）\n下一步: 先读 ${join(r.outDir, '速读.md')}`,
+          })
         }
         const result = kind === 'smart' ? decodeSmartFile(abs, outDir, sessionBase(agent)) : decodeSmartLib(abs, outDir, sessionBase(agent))
         return ({ kind: 'success', text: `已解码完成（类型: ${kind}）:\n${result.proceed}` })
@@ -4505,3 +4537,4 @@ export const _parseSmartOnce = parseSmartOnce
 export const _smartDiff = smartDiff
 export const _decodeSmartPouStructure = decodeSmartPouStructure
 export const _conflictReport = conflictReport
+export const _identify = identify

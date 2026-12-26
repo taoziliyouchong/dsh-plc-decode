@@ -8,9 +8,11 @@
 /** 后缀（不带点、小写）→ 平台层目录名。 */
 export const PLATFORM_DIRS = {
   dvp: '台达DVP',
-  project: 'CoDeSys',
+  project: '雷赛CoDeSys',
   smart: '西门子SMART',
   smartlib: '西门子SMART',
+  cxp: '欧姆龙PLC',
+  cxt: '欧姆龙PLC',
 }
 
 /**

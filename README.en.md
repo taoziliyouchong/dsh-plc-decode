@@ -12,9 +12,9 @@ Read industrial project files inside [DeepSeek Harness](https://github.com/deeps
 - **Delta WPLSoft `.dvp` (device comments and equal-length records)**: `dvp-edit` rewrites GBK device comments (variable names, notes), or swaps equal-length 5-byte records inside the program grid at an exact hit count (same-kind registers, bits, constants). Static post-edit verification is included.
 - **Siemens S7-200 SMART `.smart` (variable labels, comments, LAD networks)**: `smart-edit` offers four controlled actions — write a section comment, add one variable label for an unnamed VW address, edit an existing LAD network (insert a series normally-closed contact or change an integer constant argument), and add a new network at the end of a POU (clone an existing network, or synthesize a single-row rung of series contacts followed by a SET/RESET coil from the project's own templates). The result is decompressed, re-parsed and checked against untouched regions before success is reported.
 
-In addition, `dpa-edit` rewrites existing control variable addresses in Delta DIAScreen `.dpa` files to a new file and audits them. The same plugin row also covers HMI projects: screens, controls, tags and addresses; for Weintek EasyBuilder Pro it reads the compiled output and decodes screens, text objects, alarm events and text-library entries; for Delta DIAScreen it decodes screens, elements, addresses, texts, the picture bank and the embedded SQLite database.
+In addition, `dpa-edit` rewrites existing control variable addresses in Delta DIAScreen `.dpa` files to a new file and audits them. HMI text tables and label libraries can be edited too: `fstudio-edit`, `wincc-edit` and `ebpro-edit` handle FStudio element texts and text-library tables, WinCC project text export tables, and EBpro `.lbl` text label libraries (see Editing projects). The same plugin row also covers HMI project decoding: screens, controls, tags and addresses; for Weintek EasyBuilder Pro it reads the compiled output and decodes screens, text objects, alarm events and text-library entries; for Delta DIAScreen it decodes screens, elements, addresses, texts, the picture bank and the embedded SQLite database.
 
-**Read-only by default, edits are controlled**: decoding, diffing and checking never modify source files; the three editing sides above and `.dpa` address edits only read and write files, start or close no engineering software, and never write to the original path. Specs, criteria, reference implementations and dedicated tools ship with the package — what to change is your decision. Keep your own backup first, run the post-edit checks, and only a person in the visible editor can confirm the result opens or compiles. The headless (`--noUI`) script interface is used for read-only diagnostics only; changes not listed here are not promised (see Known limits).
+**Read-only by default, edits are controlled**: decoding, diffing and checking never modify source files; program edits, `.dpa` address edits and HMI text write-backs use file-level reads and writes only, start or close no engineering software, and write to a new file by default while keeping the original (in-place EBpro label-library writes must be turned on explicitly and keep a `.bak` automatically). Specs, criteria, reference implementations and dedicated tools ship with the package — what to change is your decision. Keep your own backup first, run the post-edit checks, and only a person in the visible editor can confirm the result opens or compiles. The headless (`--noUI`) script interface is used for read-only diagnostics only; changes not listed here are not promised (see Known limits).
 
 ## Supported files
 
@@ -24,8 +24,11 @@ In addition, `dpa-edit` rewrites existing control variable addresses in Delta DI
 | `57 01 01 00` | Delta WPLSoft / ISPSoft `.dvp` | Bundled Python script: file structure / section comments / device comments / instruction table |
 | `53 48 33 00` (SH3) | Siemens S7-200 SMART `.smart` | Embedded Node decoder: blocks / instruction records / operands / user and system symbol tables |
 | `44 45 4D 00` (DEM) | Siemens S7-200 SMART `.smartlib` | Embedded Node decoder: library variables and comment stream |
+| Text starts with `CXProgVer:="…"` and contains `ResourceCount:=`; or a PKWARE DCL header (byte 0 in 0/1, byte 1 in 4/5/6) decodes to that text | Omron CX-Programmer `.cxp` / `.cxt` | Embedded Node decoder: PKWARE DCL decompression + native text parsing → report / quick-read / variables / instructions / mnemonic reference / record |
 
 > Leadshine LeadSysStudio saves CoDeSys-format `.project` files; they decode through the same path: ST sources go to `pous/<POU>.txt`, and `/codesys-check` runs an equivalent compile check (struct members, array bounds, calls, address uniqueness, undeclared symbols).
+
+The Omron branch is pure Node with no Python dependency: `.cxp` is a PKWARE DCL (implode) stream decompressed into a CX-Programmer native text project (first line `CXProgVer:="1.x"`); `.cxt` is the same text uncompressed. Mnemonics are copied per rung as written (`@` rising and `%` falling prefixes preserved), variable comments are attached to operands, and system password values are never written to reports, records or the decompressed text copy (masked there). When the source variable table holds several comment records for one address, `变量表.tsv` copies each row as written and all operand/report comments are kept in source order (separated by `／`); the report lists these addresses in section 3. No ladder graphics or series/parallel drawing is restored, no instruction semantics are inferred, and the source file is never modified. An offline mnemonic reference ships in `assets/omron/ref/` and is used to check whether each mnemonic belongs to the current CX-Programmer vocabulary (the legacy SYSWIN table is kept for compatibility reference only); query it with `node assets/omron/instruction-ref.mjs stats | lookup <mnemonic...> | list [prefix]`.
 
 ### HMI projects
 
@@ -47,6 +50,7 @@ Prerequisites:
 - Python is not needed for `.smart` / `.smartlib`;
 - `.hmismart` database reading needs SQL Server LocalDB (WinCC flexible SMART ships the `WINCCFLEX2022` instance; `MSSQLLocalDB` is tried next; with neither, decoding falls back to a binary scan);
 - building the screen｜text Excel needs Python `openpyxl`;
+- HMI text editing tools need Python 3.9+ with `openpyxl`; `.xls` files additionally need `xlrd`/`xlwt`, and reading/writing WinCC `.xls` may need local Excel or LibreOffice Kit (set `WINCC_LO_KIT` / `WINCC_LO_NODE` to the cli.js and node paths);
 - requires DSH >= 0.3.0-rc.2.
 
 ```sh
@@ -61,7 +65,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 
 | Tool | Purpose |
 |---|---|
-| `plc-decode` | Unified entry: detect the four PLC formats and dispatch; args `file`, optional `outDir`; produces the semantic index, quick-read files and sidebar overview after decoding |
+| `plc-decode` | Unified entry: detect the PLC formats by header/content and dispatch (including Omron `.cxp`/`.cxt`); args `file`, optional `outDir`; produces the semantic index, quick-read files and sidebar overview after decoding |
 | `smart-pou-structure` | Internal structure of one POU: interface parameters (L-area address + type), box-level instruction chain, call sites and arguments |
 | `smart-lad` | Ladder reconstruction: reads `.smart` native LAD cells and prints text ladders per block and native network number (series/parallel/multi-branch, NO/NC/edge, coils, comparisons and box arguments); unverified networks are marked instead of drawn |
 | `smart-opcal` | Comparison-instruction syntax check: line-by-line against the STL exported from the same project |
@@ -77,6 +81,9 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 | `hmi-decode` | HMI unified entry: identifies `.hmismart` / `.fsprj` / `.nbp` / `.mcp` / `.emtp` / `.exob` / `.dpa` and processes it (`.hmismart` via database direct read) |
 | `hmi-diff-project` | HMI project diff for two `.hmismart` files: start screen, screen records, screen names, companion files |
 | `ebpro-decode` | Weintek EasyBuilder Pro: decode screens / text objects / alarm events / text library from the compiled `.exob` |
+| `fstudio-edit` | Flexem FStudio HMI texts: `scan` reads element texts; `make` builds a bilingual table and a text-library import table; `retag` switches the target-language column of an exported TextLib table; `.fsprj` is read-only, outputs are new tables or files |
+| `wincc-edit` | Siemens WinCC flexible/SMART project text export tables: `scan` classifies rows; `apply` writes translations into the target column (producing a re-importable `.xls`); `check` self-checks against the original; `tw` converts Simplified to Traditional (Taiwan). Works on Screens / Others / Messages export tables, not on the `.hmismart` project itself |
+| `ebpro-edit` | Weintek EBpro text label library `.lbl`: `scan` lists the state; `apply` writes the target-language slot from a TSV map (fills only untranslated/Chinese-residue rows by default; `overwrite=true` to replace existing translations; `inplace=true` writes back in place and keeps a `.bak`); `check` verifies the structure against the original. Only `.lbl` is changed, never the `.emtp` project itself |
 | `ladder-auto` | Auto ladder: renders text ladders from native `.smart` LAD cell positions and wires per block and native `net`; unverified networks are reported, not approximated |
 | `ladder-dvp` | Delta `.dvp` → text ladder, optionally limited to a line range |
 | `ladder-from-stl` | Statement list (STL) → text ladder plus a mechanical explanation per network |
@@ -125,7 +132,7 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 
 | Skill | What it covers |
 |---|---|
-| `plc-decode-workflow` | Decoding ground rules: get the export first, pair every judgement with a check, two CoDeSys traps, a route for new formats, and the semantic navigation entry for all three PLC formats |
+| `plc-decode-workflow` | Decoding ground rules: get the export first, pair every judgement with a check, two CoDeSys traps, a route for new formats; five format classes (including Omron CX-Programmer) with per-format criteria and semantic navigation entries |
 | `smart-read-project-workflow` | Reading .smart / .smartlib: container → blocks → instructions → operands → symbol tables, format constants, pin attribution, read/write judgement, native LAD topology rules and limits |
 | `delta-dvp-workflow` | Reading .dvp: decoding flow, instruction-encoding reference, semantic navigation and context queries, known limits |
 | `codesys-edit-workflow` | Editing `.project`: container and record-container format, the two "rebuild byte-for-byte before editing" criteria, a working parse/build implementation, adding Action objects and comparing addresses, post-edit checks and known limits; headless is read-only diagnostics and saving in the IDE is done by a person in the visible UI |
@@ -137,13 +144,14 @@ Restart DSH afterwards. The plugin has no npm runtime dependencies.
 
 ## Output
 
-By default the plugin writes to `解码归档/<platform layer>/<project folder name>/` in the **workspace**: the archive root holds one directory per platform (台达DVP, CoDeSys, 西门子SMART, 其他) and the project sits inside it. The folder name is used rather than the file name, so same-named projects in different folders do not overwrite each other; when one folder holds several project files, `<folder>_<file>` is used. Pass `outDir` to override.
+By default the plugin writes to `解码归档/<platform layer>/<project folder name>/` in the **workspace**: the archive root holds one directory per platform (台达DVP, 雷赛CoDeSys, 西门子SMART, 欧姆龙PLC, 其他) and the project sits inside it. The folder name is used rather than the file name, so same-named projects in different folders do not overwrite each other; when one folder holds several project files, `<folder>_<file>` is used. Pass `outDir` to override.
 
 | Format | Main files |
 |---|---|
 | `.project` | `00-索引.md` (read this first), `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `pous/<object>.txt` (readable ST sources), `raw/` (raw-string evidence), `工程内容报告.md`, `全部字符串.txt`, `对象表.md`, `项目树.md`, `程序速览.md` |
 | `.dvp` | `00-索引.md`, `速读.md` (semantic navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md` (structure / section comments / device comments / instruction table), `程序速览.md`, optional `程序解读.md` |
 | `.smart` / `.smartlib` | `00-目录.md` (read this first), `程序.lad` (native LAD text ladder, topology source), `速读.md` (address read/write navigation), `语义索引.json`, `地址索引.csv`, `解码报告.md`, `程序速览.md`, `元素记录.tsv` (index stream for native-verified blocks), `地址出现.tsv` (occurrence index across all blocks, occurrence only), `库调用实参.tsv` (connected arguments of multi-line library call boxes), `符号地址.tsv`, `分析.md`, `记录.json`, `字符串全录.txt` |
+| `.cxp` / `.cxt` | `00-索引.md` (read this first), `速读.md` (one line per non-empty rung), `解码报告.md` (PLC config, program structure, full mnemonics per rung, statistics checks, reference checks), `变量表.tsv`, `指令表.tsv`, `助记符参考.tsv`, `记录.json`, `工程文本.cxt` (decompressed text, system password values masked) |
 | `.hmismart` | `HMI解码报告.md`, `00-格式说明.md`, `10-画面.tsv`, `11-元件.tsv`, `12-文本.tsv`, `13-变量.tsv`, `14-对象类型.tsv`, `15-屏上文本.tsv`, `16-地址对照.tsv`, `17-元件变量.tsv` (object-property tag bindings), `18-事件脚本引用.tsv`, `19-报警引用.tsv`, `20-调度引用.tsv`; binary-scan output when no LocalDB |
 | `.fsprj` | `画面.tsv`, `控件.tsv`, `控件地址.tsv`, `变量.tsv` |
 | `.nbp` / `.mcp` | `解码报告.md` plus screen/control (or tag/alarm/strategy) JSON |
@@ -152,7 +160,7 @@ By default the plugin writes to `解码归档/<platform layer>/<project folder n
 
 ### Querying the semantic navigation
 
-Every decoded PLC project carries `速读.md`, `语义索引.json` and `地址索引.csv` (start with `速读.md` for CoDeSys and Delta; for Siemens SMART, read `程序.lad` for topology and `速读.md` for address read/write lookup). To inspect the context of an object, symbol, address or network, query the index and sources with the bundled scripts instead of reading whole reports:
+CoDeSys, Delta DVP and Siemens SMART projects carry `速读.md`, `语义索引.json` and `地址索引.csv` (start with `速读.md` for CoDeSys and Delta; for Siemens SMART, read `程序.lad` for topology and `速读.md` for address read/write lookup); Omron `.cxp`/`.cxt` produces `速读.md`, `指令表.tsv` and `助记符参考.tsv` (reading order in Supported files). To inspect the context of an object, symbol, address or network, query the index and sources with the bundled scripts instead of reading whole reports:
 
 ```sh
 python assets/codesys-tools/codesys_context.py <decoded dir> --object <name>   # or --symbol / --address / --task / --list
@@ -163,6 +171,7 @@ python assets/codesys-tools/smart_context.py <decoded dir> --address <addr>    #
 - CoDeSys: `pous/` holds readable sources only (`METHOD` and `ACTION` are restored from their own containers); raw strings that cannot be reliably restored are moved to `raw/` as evidence only. `语义索引.json` records object kinds, ownership, calls, callers, declared symbols and read/write points; `地址索引.csv` is derived from the same index.
 - Delta DVP: one line per network in `速读.md` gives section name, main actions and written/read addresses; every instruction lives in `语义索引.json`. `?name`, `?CMP(relation)` and unrecognised records remain inferred or undecided.
 - Siemens SMART: `程序.lad` is the native LAD text ladder (source for topology, series/parallel structure and contact polarity); `速读.md`, `语义索引.json`, `地址索引.csv` and `元素记录.tsv` cover only native-verified blocks for address read/write lookup (never parallel topology), using native block and network numbers. `地址出现.tsv` lists where an address occurs across all blocks (including unverified library blocks) without judging read/write, and `库调用实参.tsv` lists connected arguments of multi-line library call boxes by native pin labels. Use `smart-ladder-elements` for read/write judgement on native-verified blocks (normal inputs read, outputs written; pointer inputs such as DataPtr and unmatched calls marked undecided; unverified blocks outside the verdict with compile-record occurrences listed separately). Unverified library blocks or multi-line library-call networks are listed in `00-目录.md`. `记录.json` remains the raw record index for analysis tools.
+- Omron CX-Programmer: read `速读.md` → `解码报告.md` → `指令表.tsv` / `助记符参考.tsv` / `变量表.tsv` / `记录.json`; the mnemonic reference only checks vocabulary membership, not numeric function codes or operand semantics.
 - Re-decode after the project changes: old indexes expire, and re-decoding clears stale files in `pous/` and `raw/`.
 
 ## Sidebar overview
@@ -248,12 +257,21 @@ The modification side for Delta WPLSoft `.dvp` offers two controlled actions onl
 - Boundaries: a comment-only edit leaves the program area, header and tail bytes untouched; an equal-length cell swap changes neither column count, row length nor line table. Cell positions carry series/parallel meaning, so cells are never reordered or empty slots compressed; closing encodings of comparison and branch cells are not swapped based on a read-side rendering. When a WPLSoft version or model stores the line table in an unrecognised encoding, the tool says so, covers only the recognised parts and performs no row-level edits. A passing static check only means the structure is self-consistent; opening, compiling and running must be confirmed by a person in visible WPLSoft. Inserting columns, cloning rows or enlarging DBON/windows remains experimental and is not promised by this tool.
 - Rules live in the bundled skill `delta-dvp-edit-workflow` (load by name); the internal script is `assets/dvp-tools/dvp_edit.py`.
 
+### HMI text tables and label libraries
+
+- **Flexem FStudio**: tool `fstudio-edit` (`scan` / `make` / `retag`). `scan` reads element texts; `make` builds a bilingual table and a text-library import table; `retag` changes only the target-language column of an exported TextLib table and leaves other columns untouched, producing a re-importable xlsx. `.fsprj` is read-only and the project itself is never modified; after importing into the FStudio text library, tick "use text library" on each element to point at the entry.
+- **Siemens WinCC**: tool `wincc-edit` (`scan` / `apply` / `check` / `tw`). `apply` writes translations into the target column and produces a re-importable `.xls`; `check` verifies row count, key column, ignored rows, Chinese residue and one translation per source; `tw` converts Simplified to Traditional (Taiwan). It edits the Screens / Others / Messages export tables, not the `.hmismart` project; save the project in WinCC after re-importing.
+- **Weintek EBpro**: tool `ebpro-edit` (`scan` / `apply` / `check`). `apply` writes the target-language slot from a TSV map (only untranslated/Chinese-residue rows by default; `overwrite=true` to replace existing translations; `inplace=true` writes back in place and keeps a `.bak`); `check` verifies equal entry count, names, state counts, slot counts and end marker, untouched source slots, and no empty or Chinese-residue target slots. Only the exported `.lbl` text label library is changed, never the `.emtp` project itself; opening it in the vendor software is confirmed by a person.
+- Scripts live in `assets/hmi-i18n/` (`fstudio_i18n.py`, `wincc_i18n.py`, `ebpro_lbl_i18n.py`, `tw_phrases.tsv`). The tools only read and write tables and label libraries, start no engineering software; whether the vendor software imports and applies the result is confirmed by a person.
+
 ## Known limits
 
 - Editing `.project`: direct binary editing covers CoDeSys V3.5 family projects (including LeadSysStudio-saved ones) only; Delta `.dvp` has its own editing side and Siemens `.smart` is edited through `smart-edit`. Changing `A` values, `cfg` entries other than the record count, and `type` is unverified; never delete string-table entries (indices shift and every object breaks); leave the user/password hashes in the project root object alone. `add_action.py` only adds the action object and does not edit the parent program body; write the call statements separately.
 - Editing `.smart`: only the observed `SH3` header, zlib body and R02.04 LAD networks (V02.04 / V02.08 save forms) are covered; only the four actions `comment`, `add-var-label`, `edit-network`, `add-network` are open; existing symbols cannot be edited, labels cannot be batch-added or made longer or of other data types, contacts or instruction boxes cannot be deleted, multi-row parallel networks cannot be hand-drawn, and no compiled STL is generated. A custom `rung` synthesizes only a single-row series chain of NO/NC contacts followed by one SET or RESET coil; multi-row parallel logic, timers/counters/function boxes and ordinary output coils are out of scope. Symbol-text and address-reference forms are written in the project's own encoding and never mixed; actual opening or compilation is confirmed by a person.
 - Editing `.dvp`: only the recognised program-grid and `Device Comment` structure is covered; device comments and equal-length cell swaps are the controlled actions, and no other edit is offered as a general capability. Saved variants whose line-table encoding is not recognised get no row-level edits. A passing static check does not replace opening, compiling or running the file in WPLSoft.
 - Editing `.dpa`: only existing control read/write address fields can change; no adding/deleting controls, editing macros or embedded blocks. The control-address audit flags missing or malformed read/write addresses from field format and widget-role duties; system action names of login/password widgets (such as `Login` or `SetUserPassword`) are listed separately as system functions and are not address errors. The audit is a static hint, and the final word is DIAScreen compiling/opening the file. A passing decode only proves the container, records and address tables are readable; it does not mean DIAScreen can compile or download the project — on a storage-related compile error, compare against a known-good backup on the same machine first instead of declaring the file corrupt.
+- Editing HMI texts: covers FStudio element texts and text-library tables, WinCC project text export tables (Screens / Others / Messages), and EBpro `.lbl` text label libraries; the project itself is not modified directly. Reading or writing `.xls` tables needs local Excel or LibreOffice Kit (environment variables `WINCC_LO_KIT` / `WINCC_LO_NODE`), and `.xls` handling in `fstudio-edit` additionally needs `xlrd` / `xlwt`.
+- Omron `.cxp`/`.cxt`: decompression, native text parsing and archiving only; no ladder graphics or series/parallel drawing, no instruction semantics inference; the mnemonic reference only checks vocabulary membership and holds no numeric function-code mapping, operand rules or semantics.
 
 - HMI projects: `.hmismart` is a SQL Server database file; the screen / object / text attribution chain comes from joining its tables. Without a local LocalDB, decoding falls back to a binary scan that yields only object names and unattributed texts. Sibling `{{GUID}}.data` (ES2RT stream) still adds tag names, control names and binding candidates. Without tags, a FStudio project keeps control addresses only in the action table of `Bin\fshmi.bin`. MCGS decoding needs a sample to verify against.
 - Weintek EasyBuilder Pro: the `.emtp` body is compressed and encrypted, so only the compiled `.exob` of the same project can be read; the tables reflect the project **at compile time** (recompile first if the project changed). The compiled output carries only the source language, no translations. Screen membership is inferred from object-stream segments; x/y/w/h in the tables are text-box metrics, not screen coordinates.
@@ -268,7 +286,7 @@ The modification side for Delta WPLSoft `.dvp` offers two controlled actions onl
 
 ```sh
 npm run check                 # syntax check
-npm run smoke                 # load the plugin and verify registrations (31 tools / 23 commands)
+npm run smoke                 # load the plugin and verify registrations (34 tools / 23 commands)
 npm run smoke -- <project>    # additionally decode one real project end-to-end
 npm run build:client          # rebundle the sidebar UI after editing view/entry.jsx
 npm run check:client          # verify view/client.js matches its source
@@ -278,7 +296,7 @@ npm pack --dry-run            # inspect package contents (node_modules and publi
 ## Structure
 
 ```
-index.js                     plugin entry: tool and command registration, format dispatch, SMART decoder, quick-read and semantic-index wiring
+index.js                     plugin entry: tool and command registration, multi-format dispatch, SMART and Omron decoders, quick-read and semantic-index wiring
 hmi.js                       HMI decoding module (tools/commands/skill registration, called by index.js)
 ladder.js                    ladder rendering module (off by default, /ladder on; called by index.js)
 assets/decode-pack.mjs       decoded-output writer (indexes, tables, records; SMART writes native text ladder to 程序.lad, derived index stream to 元素记录.tsv, plus 地址出现.tsv and 库调用实参.tsv)
@@ -332,6 +350,9 @@ assets/pack-ladder.mjs       pack every block of a .smart project into one text-
 assets/dvp-ladder.mjs        .dvp auto renderer (used by ladder-dvp)
 assets/platform.mjs          project extension → archive platform layer
 assets/dvp-quickread.mjs     semantic navigation builder for all three PLC formats (quick-read, semantic index and address index)
+assets/omron/                Omron CX-Programmer decoding: cxp-codec.mjs (DCL decompression), cxt-parser.mjs (native text parser), omron-decode.mjs (detection, archive and reports), instruction-ref.mjs (mnemonic reference lookup; ref/ holds the offline word lists)
+assets/hmi-i18n-edit.mjs    fstudio-edit / wincc-edit / ebpro-edit tool registration (argument checks, action dispatch, result notes)
+assets/hmi-i18n/            HMI text-table and label-library write-back scripts (fstudio_i18n.py, wincc_i18n.py, ebpro_lbl_i18n.py, tw_phrases.tsv)
 assets/dvp-speedview.mjs     Delta instruction-sequence layout for the sidebar pane
 assets/dvp-wplview.mjs       WPLSoft instruction-table layout
 view/index.js                sidebar host routes (project list / unit body / decode on demand)
