@@ -528,7 +528,7 @@ def _parse_rung_spec(spec):
             else:
                 raise DvpError("contacts[%d] 必须是 {op,addr} 或字符串" % j)
         if not isinstance(coil, dict):
-        raise DvpError("coil 必须是 {op,addr}（如 {\"op\":\"OUT\",\"addr\":\"Y10\"}）")
+            raise DvpError("coil 必须是 {op,addr}（如 {\"op\":\"OUT\",\"addr\":\"Y10\"}）")
         items.append((str(coil.get("op") or coil.get("kind") or "").upper(), str(coil.get("addr") or coil.get("address") or "")))
     else:
         raise DvpError("rung 必须是字符串或 {contacts, coil}")
@@ -537,19 +537,8 @@ def _parse_rung_spec(spec):
     return items
 
 
-def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False):
-    """指令级新增一条网络：位触点＋线圈 → 自动生成 5 字节记录并按步长插入一行。
-
-    支持触点 LD/LDI/AND/ANI（1 步）与 LDP/ANDP/LDF/ANDF 边沿（2 步），设备 M/X/Y/T；
-    线圈 OUT（1 步）与 SET/RST（4 步，功能格头+位操作数），设备 M/Y；行头固定 LD M1000（1 步）。
-    并联/ORB 由格子图列/格位置编码，不在本动作生成；比较/定时器/指令盒也不支持，明确报错并指向 add-network。
-    """
-    data = Path(src).read_bytes()
-    if not dry_run:
-        if not out:
-            raise DvpError("非 dry-run 必须给 --output")
-        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(out)):
-            raise DvpError("输出路径不能等于输入；本工具只写新文件")
+def build_rung_records(rung):
+    """解析 rung 并生成 5 字节记录、步数权重与回读（add_rung 与单测共用；不读文件）。"""
     items = _parse_rung_spec(rung)
     coil_op, coil_addr = items[-1]
     contacts = items[:-1]
@@ -605,7 +594,29 @@ def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False)
     shown.append("%s %s" % (coil_op, canon))
     details.append("%s %s（%s 内部值 %d）" % (coil_op, canon, dev, val))
     steps = 1 + contact_steps + coil_steps
-    cells_n = len(recs)
+    return {
+        "records": recs, "shown": shown, "details": details, "steps": steps, "cells": len(recs),
+        "coil_op": coil_op, "contact_steps": contact_steps, "coil_steps": coil_steps,
+    }
+
+
+def add_rung(src, out, rung, insert_after_row=None, updates=None, dry_run=False):
+    """指令级新增一条网络：位触点＋线圈 → 自动生成 5 字节记录并按步长插入一行。
+
+    支持触点 LD/LDI/AND/ANI（1 步）与 LDP/ANDP/LDF/ANDF 边沿（2 步），设备 M/X/Y/T；
+    线圈 OUT（1 步）与 SET/RST（4 步，功能格头+位操作数），设备 M/Y；行头固定 LD M1000（1 步）。
+    并联/ORB 由格子图列/格位置编码，不在本动作生成；比较/定时器/指令盒也不支持，明确报错并指向 add-network。
+    """
+    data = Path(src).read_bytes()
+    if not dry_run:
+        if not out:
+            raise DvpError("非 dry-run 必须给 --output")
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(out)):
+            raise DvpError("输出路径不能等于输入；本工具只写新文件")
+    built = build_rung_records(rung)
+    recs = built["records"]; shown = built["shown"]; details = built["details"]
+    steps = built["steps"]; cells_n = built["cells"]
+    coil_op = built["coil_op"]; contact_steps = built["contact_steps"]; coil_steps = built["coil_steps"]
     L = layout(data)
     entries = L["entries"]
     if entries is None:
