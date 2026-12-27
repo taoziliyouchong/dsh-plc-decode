@@ -1,6 +1,6 @@
 {
   "name": "dsh-plc-decode",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "在 DSH 里解码 CoDeSys、台达 DVP、西门子 S7-200 SMART、欧姆龙 CX-Programmer 的 PLC 工程与常见触摸屏工程，产出可读代码、文字梯形图、语义索引与结构化表，并提供受控修改、改后体检、软件隐藏实开验证与侧栏程序速览。",
   "icon": "assets/icon-180.png",
   "type": "module",
@@ -31,6 +31,10 @@
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
     "dsh": ">=0.3.0-rc.2"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-skill": ">=0.3.0-rc.2 || >=0.4.0-alpha.0",
+    "@deepseek-ai/schemastery": ">=3.0.0"
   },
   "os": ["win32"],
   "dsh": {
