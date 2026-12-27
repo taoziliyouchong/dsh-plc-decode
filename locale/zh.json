@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PLC 与触摸屏工程解码",
+    "description": "把 CoDeSys、台达 DVP、西门子 S7-200 SMART、欧姆龙 CX-Programmer 的 PLC 工程与常见触摸屏工程解成可读代码、文字梯形图、语义索引与结构化表，提供受控修改、改后体检、软件隐藏实开验证与侧栏程序速览。",
+    "detail": "docs/DETAIL.md"
+  }
+}

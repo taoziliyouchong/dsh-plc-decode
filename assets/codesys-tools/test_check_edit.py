@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """addrspan 位宽规则回归测试：改类型表或跨度公式前先跑本文件。"""
+import os
+import tempfile
 import unittest
 import check_edit as cp
 
@@ -264,6 +266,55 @@ class TestGenericChecks(unittest.TestCase):
         fails, notes = [], []
         cp.check_task_calls(self.task_ctx(payload), fails, notes)
         self.assertTrue(any('应为分隔符 0x29 或结束符' in f for f in fails), fails)
+
+
+class TestOrigFingerprintStore(unittest.TestCase):
+    def setUp(self):
+        self._old_mid = os.environ.get('PLCDECODE_MIDDLE_DIR')
+        self.td = tempfile.mkdtemp(prefix='plc-fp-test-')
+        self.addCleanup(self._cleanup)
+        self.orig_dir = os.path.join(self.td, 'orig')
+        os.makedirs(self.orig_dir)
+        self.orig = os.path.join(self.orig_dir, 'a.project')
+        with open(self.orig, 'wb') as f:
+            f.write(b'v1')
+        os.environ['PLCDECODE_MIDDLE_DIR'] = os.path.join(self.td, 'mid')
+
+    def _cleanup(self):
+        if self._old_mid is None:
+            os.environ.pop('PLCDECODE_MIDDLE_DIR', None)
+        else:
+            os.environ['PLCDECODE_MIDDLE_DIR'] = self._old_mid
+        import shutil
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def test_baseline_written_to_mid_dir_not_orig_dir(self):
+        fails, notes = [], []
+        cp.check_orig_untouched(self.orig, fails, notes)
+        self.assertEqual(fails, [])
+        self.assertFalse(os.path.exists(os.path.join(self.orig_dir, '.orig-fp.json')))
+        self.assertEqual(os.listdir(self.orig_dir), ['a.project'])
+        self.assertEqual(len(os.listdir(os.path.join(self.td, 'mid', 'orig-fp'))), 1)
+        fails2, notes2 = [], []
+        cp.check_orig_untouched(self.orig, fails2, notes2)
+        self.assertEqual(fails2, [])
+        self.assertTrue(any('原件未被改动' in n for n in notes2))
+        with open(self.orig, 'wb') as f:
+            f.write(b'v2')
+        fails3, _ = [], []
+        cp.check_orig_untouched(self.orig, fails3, [])
+        self.assertTrue(any('原件已被改动' in x for x in fails3))
+
+    def test_write_failure_reported_explicitly(self):
+        blocker = os.path.join(self.td, 'blocker-file')
+        with open(blocker, 'wb') as f:
+            f.write(b'x')
+        os.environ['PLCDECODE_MIDDLE_DIR'] = os.path.join(blocker, 'sub')
+        fails, notes = [], []
+        cp.check_orig_untouched(self.orig, fails, notes)
+        self.assertEqual(fails, [])
+        self.assertTrue(any('未核对原件是否被改动' in n for n in notes), notes)
+        self.assertFalse(os.path.exists(os.path.join(self.orig_dir, '.orig-fp.json')))
 
 
 if __name__ == '__main__':

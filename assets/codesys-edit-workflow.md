@@ -22,14 +22,14 @@
 
 ## 体检工具
 
-`assets/codesys-tools/check_edit.py` —— 检查项按函数注册，内置若干项；退出码 0／1。带 `--baseline` 时同一套检查再跑一遍基线做差集：输出「本次新增不过项」与「基线已有提示」两个清单及数量；新增为 0 且 `openable` 通过时退出码 0，`openable` 未通过单列仍算失败。
+`check_edit.py`（位于插件 `assets/codesys-tools/`，本技能资源根下的 `codesys-tools/`；模型优先直接用工具 `codesys-edit-check`，不要以会话工作区为基准拼相对路径）—— 检查项按函数注册，内置若干项；退出码 0／1。带 `--baseline` 时同一套检查再跑一遍基线做差集：输出「本次新增不过项」与「基线已有提示」两个清单及数量；新增为 0 且 `openable` 通过时退出码 0，`openable` 未通过单列仍算失败。模型直接调用用工具 `codesys-edit-check`：`mode=container`（默认）只跑 `zip-format,openable`；`mode=full` 跑全部检查项（传 `baseline` 做差集、`orig` 传原件启用指纹与变量集合比对、`only` 挑项）；`mode=static` 直接给 `.project` 或已解码目录做结构体成员、调用存在性、地址唯一、数组越界、未声明符号的等价编译静态校验（脚本 `assets/codesys-tools/check_project.py`，有不过项退出码为 1）。原件指纹基线存工作区 `_中间文件/orig-fp`，不写原件目录。
 
 ```
-python check_edit.py 改后.project --orig 原件.project
-python check_edit.py 改后.project --list
-python check_edit.py 改后.project --only persistent
-python check_edit.py 改后.project --only persistent-format
-python check_edit.py 改后.project --extra my_checks.py
+python -B check_edit.py 改后.project --orig 原件.project
+python -B check_edit.py 改后.project --list
+python -B check_edit.py 改后.project --only persistent
+python -B check_edit.py 改后.project --only persistent-format
+python -B check_edit.py 改后.project --extra my_checks.py
 ```
 
 - `structure`：每对象能解析、重建与原字节一致、无空 section、section 末条不带终止符、cfg 末项等于记录数、字符串索引不越界。
@@ -132,7 +132,7 @@ A 值、cfg 里除记录数以外的项、type，都仍属未验证的改动范�
 - `read_project.py` 把 `METHOD`（记录容器类型 0x43）还原为 `method-container`、`ACTION`（0x42）还原为 `action-container`，可读 ST 写入 `pous/`；无法可靠还原的原始串分流到 `raw/` 并标 `raw-evidence`，不参与调用、符号与地址索引。方法与动作是所属程序／功能块的子对象，归属看各自的父引用。
 - `语义索引.json` 是单一结构化索引：对象类型、归属、摘要、工程内调用与被调用、声明符号及读写点。`地址索引.csv` 由同一索引派生。`assets/dvp-quickread.mjs` 的 `buildCodesysQuickRead` 读它生成语义导航 `速读.md`，并修订 `00-索引.md` 的文件清单与读法。
 - 查上下文用 `python assets/codesys-tools/codesys_context.py <解码目录> --object <对象名>`（取它和工程内调用的闭包）、`--symbol <变量名>`、`--address %MW…`、`--task <任务名>`、`--list`；只读索引与源码。
-- 核对产物：`python assets/codesys-tools/check_edit.py <工程.project> --decoded <解码目录> --only semantic`，查对象文件、行数、调用目标与 called_by、符号读写点、地址索引完整性和索引导航口径。改了导出规则时同批改这里。
+- 核对产物：核对产物优先用工具 `codesys-edit-check`（mode 传 full、only 传 semantic、decoded 传已解码目录、file 传工程文件）；手动跑脚本时须用插件目录 `assets/codesys-tools/check_edit.py` 的绝对路径并加 `-B`，查对象文件、行数、调用目标与 called_by、符号读写点、地址索引完整性和索引导航口径。改了导出规则时同批改这里。
 
 ## 改完必须过的闸门：软件实开标记 openable=true
 

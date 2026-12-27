@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url'
 process.env.DSH_OPENCHECK_DIR = join(tmpdir(), 'plc-decode-smoke-opencheck')
 const { apply, inject, name: pluginName } = await import('../index.js')
 
-const EXPECTED_TOOLS = 42
+const EXPECTED_TOOLS = 43
 const EXPECTED_COMMANDS = 23
 
 let failed = 0
@@ -301,10 +301,48 @@ async function checkDecode(fileArg) {
   }
 }
 
+async function checkContracts() {
+  console.log('== 新增契约 ==')
+  const chkTool = tools.get('codesys-edit-check')
+  const modes = chkTool?.parameters?.properties?.mode?.enum || []
+  if (!['container', 'full', 'static'].every((m) => modes.includes(m))) fail('codesys-edit-check 缺 mode 三档参数')
+  else if (!chkTool.parameters.properties.orig || !chkTool.parameters.properties.only) fail('codesys-edit-check 缺 orig / only 参数')
+  else if (JSON.stringify(chkTool.parameters.required) !== JSON.stringify(['file'])) fail('codesys-edit-check required 应只含 file（baseline 按 mode 校验）')
+  else pass('codesys-edit-check mode / orig / only 参数契约')
+  if (chkTool?.parameters?.properties?.decoded?.type !== 'string') fail('codesys-edit-check 缺 decoded 参数')
+  const ctxTool = tools.get('plc-context')
+  if (!ctxTool) fail('缺 plc-context 工具')
+  else if (JSON.stringify(ctxTool.parameters?.required || []) !== JSON.stringify(['file'])) fail('plc-context required 应只含 file')
+  else pass('plc-context 工具注册与参数契约')
+  const decTool = tools.get('plc-decode')
+  if (decTool?.parameters?.properties?.reuse?.type !== 'boolean' || (decTool.parameters.required || []).includes('reuse')) fail('plc-decode 的 reuse 应为可省布尔参数')
+  else pass('plc-decode reuse 可省参数契约')
+  for (const name of ['smart-edit', 'dvp-edit', 'dpa-edit']) {
+    const t = tools.get(name)
+    if (!t?.parameters?.properties?.overwrite || t.parameters.properties.overwrite.type !== 'boolean') fail(`${name} 缺 overwrite 布尔参数`)
+    else if ((t.parameters.required || []).includes('overwrite')) fail(`${name} 的 overwrite 不应为必填（默认可省）`)
+    else pass(`${name} overwrite 可省参数契约`)
+  }
+
+  const skillMap = new Map()
+  for (const factory of skillProviders) {
+    const provider = await factory()
+    for (const s of await provider.list()) skillMap.set(s.name, s)
+  }
+  for (const name of ['plc-decode-workflow', 'codesys-edit-workflow']) {
+    if (skillMap.get(name)?.invocation?.modelInvocable !== true) fail(`${name} 应允许模型按需加载（modelInvocable=true）`)
+    else pass(`${name} modelInvocable=true`)
+  }
+  const staticPy = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'codesys-tools', 'check_project.py'), 'utf8')
+  if (!staticPy.includes('sys.exit(1 if (struct_field_issues')) fail('静态检查脚本缺非零退出码')
+  else pass('静态检查脚本不过时退出码非 0')
+}
+
 console.log('== 装载 ==')
 await apply(ctx)
 checkPlugin()
 checkRegistrations()
+await checkContracts()
 console.log('== 浏览器半边 ==')
 checkClient()
 console.log('== 依赖 ==')

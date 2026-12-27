@@ -27,6 +27,7 @@ KEYWORDS = {
     "VAR_INPUT","VAR_OUTPUT","VAR_GLOBAL","VAR_GLOBAL_CONSTANT","VAR_GLOBAL_RETAIN",
     "VAR_GLOBAL_PERSISTENT","VAR_GLOBAL_RETAIN_PERSISTENT","VAR_TEMP","STRUCT","END_STRUCT",
     "TYPE","END_TYPE","FUNCTION_BLOCK","FUNCTION","PROGRAM","ACTION","METHOD","INTERFACE",
+    "END_PROGRAM","END_FUNCTION_BLOCK","END_FUNCTION","END_ACTION","END_METHOD","END_CLASS","END_INTERFACE",
     "IMPLEMENTS","EXTENDS","CONSTANT","RETAIN","PERSISTENT","ARRAY","OF","POINTER","AT",
     "AND","OR","XOR","NOT","TRUE","FALSE","BOOL","INT","DINT","UDINT","UINT","REAL",
     "LREAL","WORD","DWORD","BYTE","STRING","SINT","USINT","TIME","TOD","DATE","DT",
@@ -388,3 +389,5 @@ else:
     print("  ✓ 无")
 
 print(u"\n结论: 静态等价检查; 最终以 LeadSysStudio 编译为准 (工程已在 IDE 打开)")
+
+sys.exit(1 if (struct_field_issues or call_issues or addr_issues or header_issues or cross_issues) else 0)

@@ -473,7 +473,14 @@ def main():
         res['reason'] = '扩展名与检查类型不符: %s' % ext
         print(json.dumps(res, ensure_ascii=False))
         return
-    work = tempfile.mkdtemp(prefix='dsh-plc-hidden-open-')
+    _mid = os.environ.get('PLCDECODE_MIDDLE_DIR')
+    _root = os.path.join(_mid, 'plc-hidden-open-work') if _mid else None
+    if _root:
+        try:
+            os.makedirs(_root, exist_ok=True)
+        except OSError:
+            _root = None
+    work = tempfile.mkdtemp(prefix='dsh-plc-hidden-open-', dir=_root)
     copy = os.path.join(work, COPY_STEM + ext)
     shutil.copyfile(src, copy)
     exe, cmdline = resolve_open(kind, copy, a.exe)

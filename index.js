@@ -19,7 +19,7 @@
  * 改前自留备份）；解码产物默认写入工作区 `解码归档/<平台层>/<工程名>/`。
  */
 
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, readdirSync, rmSync, statSync, renameSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { inflateSync } from 'node:zlib'
 import { homedir, tmpdir } from 'node:os'
@@ -37,7 +37,7 @@ import { apply as applyLadder, maybeLadderHint } from './ladder.js'
 import { apply as applyView, buildCodesysSpeedView, buildSmartSpeedView, buildSpeedView, notifySpeedView } from './view/index.js'
 import { buildCodesysQuickRead, buildSmartQuickRead } from './assets/dvp-quickread.mjs'
 import { registerSmartEdit } from './assets/siemens-smart-edit.mjs'
-import { platformOf } from './assets/platform.mjs'
+import { platformOf, archiveDirFor, writeSourceRecord, isArchiveFreshForSource } from './assets/platform.mjs'
 import { detectOmronProject, decodeOmronProject } from './assets/omron/omron-decode.mjs'
 import { applyHmiI18n } from './assets/hmi-i18n-edit.mjs'
 import { applyHmiAutoresize } from './assets/hmi-autoresize-edit.mjs'
@@ -50,8 +50,22 @@ export const inject = ['skills', 'tools', 'commands', 'shell', 'sandboxPolicy']
 /* ---------- 校准表：解不出的字节/功能码 → 名字（$DSH_HOME/plc-calibration.json） ---------- */
 const CALIB_FILE = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plc-calibration.json')
 const CALIB_CMD = 'plc-calibrate'
-function readCalib() { try { return JSON.parse(readFileSync(CALIB_FILE, 'utf8')) } catch { return {} } }
-function writeCalib(obj) { try { mkdirSync(dirname(CALIB_FILE), { recursive: true }); writeFileSync(CALIB_FILE, JSON.stringify(obj, null, 2), 'utf8') } catch { /* 写不进去不影响解码 */ } }
+function readCalib() {
+  try { return JSON.parse(readFileSync(CALIB_FILE, 'utf8')) }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return {}
+    try { renameSync(CALIB_FILE, CALIB_FILE + '.corrupt-' + Date.now() + '.bak') } catch { /* 挪不走也绝不拿空表覆盖 */ }
+    return {}
+  }
+}
+function writeCalib(obj) {
+  const tmp = CALIB_FILE + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8)
+  try {
+    mkdirSync(dirname(CALIB_FILE), { recursive: true })
+    writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8')
+    renameSync(tmp, CALIB_FILE)
+  } catch { /* 写不进去不影响解码；失败时旧文件保持原样 */ }
+}
 function calibArgs() { try { if (!existsSync(CALIB_FILE)) writeCalib({}) } catch {} ; return existsSync(CALIB_FILE) ? ['--calib', CALIB_FILE] : [] }
 /** 从报告里捞出「没解出来」的字节/功能码（DVP 未识别记录表 + 未定名功能码 ??XX）。 */
 function collectUnknowns(text) {
@@ -115,7 +129,7 @@ function archiveRootPath(base) {
 
 /** ── Python 解释器发现 ──
  *  顺序：插件配置 python／环境变量 PLCDECODE_PYTHON、DSH_PYTHON → DSH 内置运行时 → py -3 → PATH 的 python。
- *  每个候选先用 -c 自检：退出码非 0 或落在 WindowsApps 占位目录都拒绝；结果按会话缓存。 */
+ *  每个候选先用 -c 自检：退出码非 0 或落在 WindowsApps 占位目录都拒绝；结果按解释器配置在进程内跨会话缓存。 */
 let CONFIG_PYTHON = ''
 let CONFIG_LEADSYS_EXE = ''
 let CONFIG_LEADSYS_PROFILE = ''
@@ -124,11 +138,11 @@ const PY_CACHE = new Map()
 function pythonCandidates() {
   const list = []
   const seen = new Set()
-  const add = (inv, exe, source, explicit) => {
-    const key = inv.toLowerCase()
+  const add = (inv, exe, source, explicit, preArgs = []) => {
+    const key = (inv + ' ' + preArgs.join(' ')).toLowerCase()
     if (seen.has(key)) return
     seen.add(key)
-    list.push({ inv, exe, source, explicit })
+    list.push({ inv, exe, source, explicit, preArgs })
   }
   if (CONFIG_PYTHON) add(psq(CONFIG_PYTHON), CONFIG_PYTHON, '插件配置 python', true)
   for (const k of ['PLCDECODE_PYTHON', 'DSH_PYTHON']) {
@@ -146,7 +160,7 @@ function pythonCandidates() {
     const exe = join(rtRoot, d, 'dependencies', 'python', 'python.exe')
     if (existsSync(exe)) add(psq(exe), exe, 'DSH 内置运行时', false)
   }
-  add('py -3', 'py -3', 'py 启动器', false)
+  add('py', 'py -3', 'py 启动器', false, ['-3'])
   add('python', 'python', 'PATH 中的 python', false)
   return list
 }
@@ -154,7 +168,8 @@ function pythonCandidates() {
 /** 自检一个候选解释器：能启动、退出码 0，且真实路径不是 WindowsApps 占位。 */
 async function probePython(ctx, exec, cand) {
   if (/windowsapps/i.test(cand.exe)) return { ok: false, why: 'WindowsApps 占位解释器（不是真实 Python）' }
-  const cmd = `$env:PYTHONIOENCODING='utf-8'; & ${cand.inv} -c "import sys; print(sys.executable)"`
+  const launcher = [cand.inv, ...cand.preArgs].join(' ')
+  const cmd = `$env:PYTHONIOENCODING='utf-8'; & ${launcher} -c "import sys; print(sys.executable)"`
   let res
   try {
     const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
@@ -178,9 +193,9 @@ async function probePython(ctx, exec, cand) {
   return { ok: true, exe }
 }
 
-/** 本会话可用的 Python 解释器；成功与失败都按会话缓存，不重复探测。 */
+/** 本进程可用的 Python 解释器；成功与失败都按解释器配置跨会话缓存，不随新会话重复起 shell 探测。 */
 async function resolvePython(ctx, exec) {
-  const key = exec?.agent?.session?.id || ''
+  const key = 'process-python'
   const hit = PY_CACHE.get(key)
   if (hit) {
     if (hit.ok) return hit
@@ -190,7 +205,7 @@ async function resolvePython(ctx, exec) {
   for (const cand of pythonCandidates()) {
     const r = await probePython(ctx, exec, cand)
     if (r.ok) {
-      const ok = { ok: true, inv: cand.inv, exe: r.exe, source: cand.source }
+      const ok = { ok: true, inv: [cand.inv, ...cand.preArgs].join(' '), exe: r.exe, source: cand.source }
       PY_CACHE.set(key, ok)
       return ok
     }
@@ -224,31 +239,51 @@ function gbk(buf) {
   return globalDecoder.decode(buf)
 }
 
+/** 校验输出路径：永不等于输入原件（含目录联接/符号链接指向同一文件）；已有输出默认拒写，overwrite=true 才覆盖。 */
+function checkEditOutput(inputAbs, outputRaw, overwrite, inputLabel = '输入') {
+  const out = resolve(String(outputRaw ?? '').trim())
+  const inRp = (() => { try { return realpathSync(inputAbs) } catch { return resolve(inputAbs) } })()
+  const outRp = (() => { try { return realpathSync(out) } catch { return out } })()
+  if (out.toLowerCase() === resolve(inputAbs).toLowerCase() || outRp.toLowerCase() === inRp.toLowerCase()) {
+    throw new Error(`输出路径不能等于${inputLabel}原件（含别名/联接指向同一文件）；工具只写新文件`)
+  }
+  if (existsSync(out) && !overwrite) {
+    throw new Error(`输出文件已存在：${out}\n不想覆盖请换 output 文件名；确认要覆盖同名输出请传 overwrite: true（输入原件仍不会被改）。`)
+  }
+  return out
+}
+
 function psq(value) {
   return `'${String(value).replace(/'/g, "''")}'`
 }
 
-/** 软件实开标记目录：与 check_edit.py 的 openable 检查共用；按文件内容哈希绑定，旧标记不能给新内容作保。 */
-const OPEN_MARK_DIR = process.env.DSH_OPENCHECK_DIR
-  || (process.env.DSH_HOME ? join(process.env.DSH_HOME, 'open-check') : join(tmpdir(), 'dsh-opencheck'))
+/** 实开标记目录：JS 写标记与 Python 读标记统一从同一函数取值，并经 runPy 显式传给子进程环境。 */
+function openMarkDir() {
+  return process.env.DSH_OPENCHECK_DIR
+    || (process.env.DSH_HOME ? join(process.env.DSH_HOME, 'open-check') : join(tmpdir(), 'dsh-opencheck'))
+}
 
 function writeOpenMarker(abs, openable) {
   try {
     const sha256 = createHash('sha256').update(readFileSync(abs)).digest('hex')
-    const marker = join(OPEN_MARK_DIR, sha256 + '.json')
+    const dir = openMarkDir()
+    const marker = join(dir, sha256 + '.json')
     if (openable) {
-      mkdirSync(OPEN_MARK_DIR, { recursive: true })
-      writeFileSync(marker, JSON.stringify({
+      mkdirSync(dir, { recursive: true })
+      const tmp = marker + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8)
+      writeFileSync(tmp, JSON.stringify({
         openable: true,
         sha256,
         checkedAt: new Date().toISOString(),
         method: 'LeadSys projects.open/close on a temporary copy',
       }, null, 2), 'utf8')
+      renameSync(tmp, marker)
     } else {
       rmSync(marker, { force: true })
     }
-  } catch {
-    /* 标记写不成时仍由 openable=false 如实返回，不把异常当通过 */
+    return { ok: true, path: marker }
+  } catch (error) {
+    return { ok: false, path: '', error: error instanceof Error ? error.message : String(error) }
   }
 }
 
@@ -284,22 +319,7 @@ function midTempDir(exec, prefix) {
  *  用工程所在文件夹名建目录（不用工程文件名）：不同文件夹里的同名工程文件（如各自的同名 .dvp）不会互相覆盖；
  *  同一文件夹里有多个工程文件时用「文件夹名_文件名」区分。 */
 function defaultArchiveDir(file, base) {
-  const dir = dirname(file)
-  const stem = basename(file, extname(file))
-  const folder = basename(dir)
-  let name = folder || stem
-  // 统一工程目录把 PLC 放在通用的 PLC/ 子目录里；直接用「PLC」当归档名会让所有工程撞进同一个目录。
-  // 这种通用容器名改用上一级工程目录名；上一级也取不到才退回文件名。
-  if (/^(plc|plcs|程序|工程|project|projects|src|source|code)$/i.test(folder)) {
-    const parent = basename(dirname(dir))
-    if (parent && parent !== folder) name = parent
-  }
-  const baseName = name
-  try {
-    const siblings = readdirSync(dir).filter((n) => /\.(smart|smartlib|dvp|project|cxp|cxt)$/i.test(n))
-    if (siblings.length > 1) name = `${baseName}_${stem}`
-  } catch { /* 读不到目录就退回文件名 */ }
-  return join(archiveRootPath(base), platformOf(file), name)
+  return archiveDirFor(file, archiveRootPath(base))
 }
 
 /** 找同源文件的旧归档（记录.json 的 fingerprint.file 同名、大小或时间不同），避免误用过期解码结论。
@@ -378,7 +398,8 @@ async function runPy(ctx, script, args, workdir, signal, exec, toolDir = CODESYS
   }
   const ws = exec?.agent?.session?.header?.cwd
   const midEnv = ws ? `$env:PLCDECODE_MIDDLE_DIR=${psq(join(ws, '_中间文件'))}; ` : ''
-  const cmd = `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& ${py.inv} -B ${psq(join(toolDir, script))} ${args.map(psq).join(' ')}`
+  const markEnv = `$env:DSH_OPENCHECK_DIR=${psq(openMarkDir())}; `
+  const cmd = `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}${markEnv}& ${py.inv} -B ${psq(join(toolDir, script))} ${args.map(psq).join(' ')}`
   const policy = ctx.sandboxPolicy && exec && exec.agent
     ? ctx.sandboxPolicy.resolve({ session: exec.agent.session })
     : undefined
@@ -390,7 +411,7 @@ async function runPy(ctx, script, args, workdir, signal, exec, toolDir = CODESYS
     ...signal ? { signal } : {},
   })
   let res = await shellResult(ctx, spec)
-  if (res.exitCode !== 0 && /PermissionError|WinError 5|OSError/.test(`${res.stderr.text} ${res.stdout.text}`)) {
+  if (res.exitCode !== 0 && /PermissionError|WinError 5/.test(`${res.stderr.text} ${res.stdout.text}`)) {
     res = await shellResult(ctx, spec)
   }
   const out = res.stdout.text.trim()
@@ -398,7 +419,10 @@ async function runPy(ctx, script, args, workdir, signal, exec, toolDir = CODESYS
   if (res.exitCode !== 0) {
     const reason = err || out || '(无输出)'
     const detail = res.timedOut ? '（超时）' : res.aborted ? '（已中止）' : ''
-    return { ok: false, text: `python 退出码 ${res.exitCode}${detail}（解释器：${py.exe}）\n${reason}` }
+    const permHint = /PermissionError|WinError 5|Access is denied|拒绝访问/i.test(reason)
+      ? '\n提示：疑似权限或沙箱写入受限。写到工作区内的解码与改工程需会话权限 workspace-write；若工作区在盘符根目录或非本人创建的文件夹，Windows 沙箱可能无法授予写权限，换到本人工作目录或更高权限会话再试。'
+      : ''
+    return { ok: false, text: `python 退出码 ${res.exitCode}${detail}（解释器：${py.exe}）\n${reason}${permHint}` }
   }
   return { ok: true, text: out }
 }
@@ -413,7 +437,8 @@ async function runPyAbs(ctx, scriptAbs, argv, workdir, signal, exec) {
   }
   const ws = exec?.agent?.session?.header?.cwd
   const midEnv = ws ? `$env:PLCDECODE_MIDDLE_DIR=${psq(join(ws, '_中间文件'))}; ` : ''
-  const cmd = `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}& ${py.inv} -B ${psq(scriptAbs)} ${argv.map(psq).join(' ')}`
+  const markEnv = `$env:DSH_OPENCHECK_DIR=${psq(openMarkDir())}; `
+  const cmd = `$env:PYTHONIOENCODING='utf-8'; $env:PYTHONDONTWRITEBYTECODE='1'; ${midEnv}${markEnv}& ${py.inv} -B ${psq(scriptAbs)} ${argv.map(psq).join(' ')}`
   const policy = ctx.sandboxPolicy && exec && exec.agent ? ctx.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
   const spec = ctx.shell.resolve({
     command: cmd,
@@ -425,7 +450,13 @@ async function runPyAbs(ctx, scriptAbs, argv, workdir, signal, exec) {
   const res = await shellResult(ctx, spec)
   const out = String(res.stdout?.text ?? '').trim()
   const err = String(res.stderr?.text ?? '').trim()
-  if (res.exitCode !== 0) throw new Error(`python 退出码 ${res.exitCode}（解释器：${py.exe}）\n${err || out || '(无输出)'}`)
+  if (res.exitCode !== 0) {
+    const reason = err || out || '(无输出)'
+    const permHint = /PermissionError|WinError 5|Access is denied|拒绝访问/i.test(reason)
+      ? '\n提示：疑似权限或沙箱写入受限。写到工作区内的操作需会话权限 workspace-write；临时目录已优先放工作区 _中间文件，若仍失败请换到本人工作目录或更高权限会话。'
+      : ''
+    throw new Error(`python 退出码 ${res.exitCode}（解释器：${py.exe}）\n${reason}${permHint}`)
+  }
   return out
 }
 
@@ -508,6 +539,7 @@ function precreateOutDir(outd, _kind = 'project') {
 async function decodeCodesysProject(ctx, projPath, signal, exec, outDir, base) {
   const { abs, dir, kind } = requireProject(projPath, '需要一个 .project / .dvp 工程文件路径（带空格请加引号）')
   const outd = outDir || defaultArchiveDir(abs, base)
+  const stBefore = statSync(abs)
   precreateOutDir(outd, kind)
   const result = kind === 'dvp'
     ? await runPy(ctx, 'dvp_decode.py', [abs, '-o', outd, ...calibArgs()], dir, signal, exec)
@@ -534,6 +566,7 @@ async function decodeCodesysProject(ctx, projPath, signal, exec, outDir, base) {
   const tail = degraded
     ? '\n⚠ 该工程是加密保存（不是 zip）：只解出符号名与中文名，读不到逻辑与梯形图。要逻辑请让原作者在软件里「另存为非加密工程」或导出 ST。'
     : ''
+  writeSourceRecord(outd, abs, stBefore)
   return { outd, kind: degraded ? 'project-加密降级' : kind, text: packNote + out.text + tail }
 }
 
@@ -1455,6 +1488,7 @@ function decodeSmartFile(file, outDir, base) {
   const byPou = {}
   for (const r of records) (byPou[r.pou] ??= []).push(r)
   const stats = Object.entries(byPou).map(([p, rs]) => `${p}(${rs.length})`).join(' ')
+  writeSourceRecord(out, file, st)
   return {
     outdir: out,
     proceed: `${staleWarn ? staleWarn + '\n' : ''}${peerWarn.length ? `⚠️ 发现同源旧归档（与当前原件指纹不一致，结论已过期，别引用）：${peerWarn.join('；')}\n` : ''}源文件指纹: ${fingerprint.size.toLocaleString()} B / ${fingerprint.mtime}\n`
@@ -3144,6 +3178,7 @@ const SKILLS = [
     name: 'plc-decode-workflow',
     description: '多品牌 PLC 工程统一解码方法论：五类识别（CoDeSys .project／台达 .dvp／西门子 .smart/.smartlib／欧姆龙 .cxp/.cxt）→ 分发解码 → 输出约定，含各格式判据与产物读法；软件实开默认隐藏（plc-hidden-open）。触摸屏工程见 hmi-decode-workflow。',
     file: 'plc-decode-workflow.md',
+    modelInvocable: true,
   },
   {
     name: 'smart-read-project-workflow',
@@ -3159,6 +3194,7 @@ const SKILLS = [
     name: 'codesys-edit-workflow',
     description: '直接改 CoDeSys/LeadSysStudio .project 的方法：容器与记录容器结构（A 是 9 字节小端整数、B 是字符串表索引、cfg 末项是记录数、section 之后的 tail 要留住）、先能逐字节重建才允许改的两条判据、现成 parse/build 实现与复验方式、已知边界。要动工程文件内容（删空行、删声明、改文本、调记录、加对象）时加载。',
     file: 'codesys-edit-workflow.md',
+    modelInvocable: true,
   },
   {
     name: 'dpa-edit-workflow',
@@ -3226,7 +3262,7 @@ export function apply(ctx, config = {}) {
   applyHmiAutoresize(ctx)
 
   // 梯形图渲染/自动成图（ladder.js）：默认关闭，/ladder on 打开。
-  applyLadder(ctx, cfg)
+  applyLadder(ctx, cfg, { runPyAbs })
 
   // 右侧栏程序速览（view/）：把解码产物读成块与网络，供界面按块翻程序。只读。
   applyView(ctx, cfg, { resolvePython })
@@ -3240,6 +3276,7 @@ export function apply(ctx, config = {}) {
       properties: {
         file: { type: 'string', description: 'PLC 工程文件路径（.project/.dvp/.smart/.smartlib/.cxp/.cxt，绝对路径或相对当前工作目录）。' },
         outDir: { type: 'string', description: '可选：输出目录；缺省写到「<归档根>\\<工程所在文件夹名>\\」（归档根默认「解码归档」，可用插件配置 archiveDir 改，见 /plc-archive；各格式一致，不写工程目录）。' },
+        reuse: { type: 'boolean', description: '可选：默认归档里已有同一源文件（路径、大小、修改时间一致）的完整解码产物时直接复用、不重新解码；默认 false 照常重新解码。仅对 .project/.dvp/.smart 且不指定 outDir 时生效。' },
       },
       required: ['file'],
       additionalProperties: false,
@@ -3263,6 +3300,21 @@ export function apply(ctx, config = {}) {
       if (!existsSync(abs)) throw new Error(`文件不存在: ${file}`)
       const outDir = typeof args.outDir === 'string' && args.outDir.trim() ? resolve(args.outDir.trim()) : undefined
       const { kind } = identify(abs)
+      const ctxToolHint = kind === 'project' || kind === 'dvp' || kind === 'smart'
+        ? '\n按对象/块/网络/地址/符号取局部上下文可用工具 plc-context（内部走插件自带上下文脚本，不必手拼脚本路径）'
+        : ''
+      if (args.reuse === true && !outDir && (kind === 'project' || kind === 'dvp' || kind === 'smart')) {
+        const candDir = defaultArchiveDir(abs, sessionBase(exec?.agent))
+        if (isArchiveFreshForSource(abs, candDir)) {
+          try { notifySpeedView(exec?.agent, abs) } catch { /* 速览通知失败不影响返回 */ }
+          const quick = join(candDir, '速读.md')
+          const nextRead = existsSync(quick) ? quick : join(candDir, kind === 'smart' ? '00-目录.md' : '00-索引.md')
+          const ladNote = kind === 'smart' ? `\n拓扑正文: ${join(candDir, '程序.lad')}` : ''
+          const speedFile = join(candDir, '程序速览.md')
+          const speedNoteReuse = existsSync(speedFile) ? `\n速览: ${speedFile}` : ''
+          return { ok: true, text: `已复用现有解码产物（reuse=true 且源文件大小与修改时间未变，未重新解码）\n类型: ${kind}\n输出目录: ${candDir}\n下一步: 先读 ${nextRead}${ladNote}${speedNoteReuse}${ctxToolHint}` }
+        }
+      }
       if (kind === 'project' || kind === 'dvp') {
         const result = await decodeCodesysProject(ctx, abs, exec.signal, exec, outDir, sessionBase(exec?.agent))
         const tail = String(result.kind).includes('加密') ? '00-目录.md' : '00-索引.md'
@@ -3298,7 +3350,7 @@ export function apply(ctx, config = {}) {
             : `\n速读生成失败: ${quick.text}`
           if (built.ok) notifySpeedView(exec?.agent, abs)
         }
-        return { ok: true, text: `已解码完成（类型: ${result.kind}）\n输出目录: ${result.outd}\n${result.text}\n${nextOf()}` + speedNote + maybeLadderHint() + reportHint(result.outd, result.kind === 'dvp' ? 'dvp' : 'codesys', abs) }
+        return { ok: true, text: `已解码完成（类型: ${result.kind}）\n输出目录: ${result.outd}\n${result.text}\n${nextOf()}` + speedNote + maybeLadderHint() + reportHint(result.outd, result.kind === 'dvp' ? 'dvp' : 'codesys', abs) + ctxToolHint }
       }
       if (kind === 'hmismart') {
         throw new Error(
@@ -3341,7 +3393,7 @@ export function apply(ctx, config = {}) {
           ? `\n速读: ${join(result.outdir, '速读.md')}\n地址索引: ${join(result.outdir, '地址索引.csv')}`
           : `\n速读生成失败: ${quick.text}`
       }
-      return { ok: true, text: `已解码完成（类型: ${kind}）:\n${result.proceed}` + quickNote + maybeLadderHint() + reportHint(result.outdir ?? outDir ?? join(sessionBase(exec?.agent), '解码归档'), 'smart', abs) }
+      return { ok: true, text: `已解码完成（类型: ${kind}）:\n${result.proceed}` + quickNote + maybeLadderHint() + reportHint(result.outdir ?? outDir ?? join(sessionBase(exec?.agent), '解码归档'), 'smart', abs) + ctxToolHint }
     },
   })
 
@@ -3492,6 +3544,141 @@ export function apply(ctx, config = {}) {
         if (args.task) argv.push('--task', String(args.task).trim())
         const r = await runPy(ctx, 'codesys_analyze.py', argv, dirname(dir), exec && exec.signal, exec)
         return { ok: r.ok, text: r.text }
+      } catch (error) {
+        return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
+      }
+    },
+  })
+
+  // ── 统一上下文查询（内部调包内 *_context.py，解析脚本绝对路径与解释器，避免技能相对路径踩空）──
+  ctx.tools.register({
+    name: 'plc-context',
+    description: '从已解码语义索引按对象/块/网络/地址/符号/任务取局部上下文（内部调用插件自带 codesys_context.py / dvp_context.py / smart_context.py，不要求拼脚本路径）。file 给 .project/.dvp/.smart 工程文件（归档产物新鲜则复用，缺失或过期自动解码）或已解码目录；不带筛选条件默认返回该工程的对象/段/块索引地图；action=check 做索引一致性核对（CoDeSys 需直接给 .project 文件，跑 semantic 检查）。只读，不改工程原件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file: { type: 'string', description: '.project / .dvp / .smart 工程文件路径，或已解码目录（含 语义索引.json）。' },
+        action: { type: 'string', enum: ['query', 'list', 'check'], description: '可选：query 按筛选条件取上下文（默认，未给条件时给索引地图）；list 列对象/段/块清单；check 核对语义索引一致性（CoDeSys 需给 .project 文件路径）。' },
+        object: { type: 'string', description: '可选（CoDeSys）：程序/动作/功能块对象名，取其及工程内调用闭包；与 symbol/address/task 互斥。' },
+        block: { type: 'string', description: '可选（SMART）：块名；只给 block 列整块各网络摘要，配 net 取该网络指令正文；与 address/symbol 互斥。' },
+        net: { type: 'integer', minimum: 1, description: '可选（SMART）：网络号，须与 block 一起传（取该块指定网络）。' },
+        segment: { type: 'integer', minimum: 1, description: '可选（DVP）：段号（从 1 起）；与 address/symbol 互斥。' },
+        address: { type: 'string', description: '可选：地址（如 %MW20、M19.0、D670）；与 object/block/segment/task 等其它筛选条件互斥。' },
+        symbol: { type: 'string', description: '可选：符号名（CoDeSys/DVP/SMART 均支持，DVP 内按地址器件查）；与其它筛选条件互斥。' },
+        task: { type: 'string', description: '可选（CoDeSys）：任务名，看挂载程序及职责；与 object/symbol/address 互斥。' },
+        maxLines: { type: 'integer', minimum: 20, maximum: 5000, description: '可选：返回结果最多行数（默认 500，超出截断并注明省略行数）。' },
+      },
+      required: ['file'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', properties: { ok: { type: 'boolean' }, text: { type: 'string' } }, required: ['ok', 'text'], additionalProperties: false },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const sig = exec && exec.signal ? exec.signal : undefined
+      const action = args.action ? String(args.action) : 'query'
+      const maxLines = Number.isInteger(args.maxLines) ? Math.max(20, Math.min(5000, args.maxLines)) : 500
+      try {
+        const raw = String(args.file ?? '').trim()
+        if (!raw) throw new Error('file 不能为空：给 .project/.dvp/.smart 工程文件或已解码目录')
+        const abs = resolve(raw)
+        if (!existsSync(abs)) throw new Error(`路径不存在: ${raw}`)
+
+        let platform = ''
+        let dir = ''
+        let projAbs = null
+        let reused = false
+        if (statSync(abs).isDirectory()) {
+          const idxPath = join(abs, '语义索引.json')
+          if (!existsSync(idxPath)) throw new Error(`目录缺少 语义索引.json（请先解码）：${abs}`)
+          const idx = JSON.parse(readFileSync(idxPath, 'utf8'))
+          if (Array.isArray(idx.objects)) platform = 'codesys'
+          else if (Array.isArray(idx.networks)) platform = 'dvp'
+          else if (Array.isArray(idx.blocks)) platform = 'smart'
+          else throw new Error(`无法从 ${idxPath} 识别平台类型（需含 objects/networks/blocks 之一）`)
+          dir = abs
+        } else {
+          const { kind } = identify(abs)
+          if (kind === 'project' || kind === 'dvp' || kind === 'smart') {
+            platform = kind === 'project' ? 'codesys' : kind
+          } else {
+            throw new Error(`不支持该工程类型的上下文查询: ${kind}（仅支持 .project / .dvp / .smart）`)
+          }
+          if (/\.project$/i.test(abs)) projAbs = abs
+          const base = sessionBase(exec?.agent)
+          const cand = defaultArchiveDir(abs, base)
+          const fresh = isArchiveFreshForSource(abs, cand)
+          if (fresh) {
+            dir = cand
+            reused = true
+          } else if (platform === 'smart') {
+            const r = decodeSmartFile(abs, undefined, base)
+            dir = r.outdir
+          } else {
+            const r = await decodeCodesysProject(ctx, abs, sig, exec, undefined, base)
+            if (!r || !r.outd) throw new Error('解码未返回输出目录')
+            dir = r.outd
+          }
+        }
+
+        const capText = (text) => {
+          const lines = String(text ?? '').split(/\r?\n/)
+          if (lines.length <= maxLines) return text
+          return lines.slice(0, maxLines).join('\n') + `\n…（已显示前 ${maxLines} 行，省略 ${lines.length - maxLines} 行；请缩小查询范围或调大 maxLines）`
+        }
+        const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0 ? v.trim() : ''
+        const object = nonEmpty(args.object), block = nonEmpty(args.block)
+        const address = nonEmpty(args.address), symbol = nonEmpty(args.symbol), task = nonEmpty(args.task)
+        const seg = Number.isInteger(args.segment) ? args.segment : null
+        const net = Number.isInteger(args.net) ? args.net : null
+
+        if (action === 'check' && platform === 'codesys') {
+          if (!projAbs) throw new Error('CoDeSys 的 action=check 需要直接给 .project 工程文件路径（内部核对 semantic 索引一致性）；传目录时请改用 query/list')
+          const r = await runPy(ctx, 'check_edit.py', [projAbs, '--decoded', dir, '--only', 'semantic'], dirname(dir), sig, exec)
+          return { ok: r.ok, text: r.ok ? capText(r.text) : r.text }
+        }
+
+        let script = 'codesys_context.py'
+        const sel = []
+        if (platform === 'codesys') {
+          const picks = []
+          if (object) picks.push(['--object', object])
+          if (symbol) picks.push(['--symbol', symbol])
+          if (address) picks.push(['--address', address])
+          if (task) picks.push(['--task', task])
+          if (picks.length > 1) throw new Error('CoDeSys 查询一次只给一个筛选条件（object / symbol / address / task 四选一）')
+          if (action === 'list') sel.push('--list')
+          else if (picks[0]) sel.push(...picks[0])
+          sel.push('--max-lines', String(maxLines))
+        } else if (platform === 'dvp') {
+          script = 'dvp_context.py'
+          const addrQ = address || symbol
+          const count = (seg !== null ? 1 : 0) + (addrQ ? 1 : 0)
+          if (count > 1) throw new Error('DVP 查询一次只给一个筛选条件（segment 或 address/symbol）')
+          if (action === 'list') sel.push('--list')
+          else if (action === 'check') sel.push('--check')
+          else if (seg !== null) sel.push('--network', String(seg))
+          else if (addrQ) sel.push('--address', addrQ)
+        } else {
+          script = 'smart_context.py'
+          if (net !== null && !block) throw new Error('SMART 的 net（网络号）需与 block（块名）一起传')
+          const picks = []
+          if (address) picks.push(['--address', address])
+          if (symbol) picks.push(['--symbol', symbol])
+          if (block && net !== null) picks.push(['--network', block, '--net', String(net)])
+          else if (block) picks.push(['--block', block])
+          if (picks.length > 1) throw new Error('SMART 查询一次只给一个筛选条件（block[/net]、address、symbol 选一）')
+          if (action === 'list') sel.push('--list')
+          else if (action === 'check') sel.push('--check')
+          else if (picks[0]) sel.push(...picks[0])
+        }
+
+        const argv = [dir, ...sel]
+        const r = await runPy(ctx, script, argv, dirname(dir), sig, exec)
+        if (!r.ok) return { ok: false, text: r.text }
+        const platName = platform === 'codesys' ? 'CoDeSys' : platform === 'dvp' ? '台达DVP' : 'SMART'
+        return { ok: true, text: `【${platName} 上下文｜${dir}${reused ? '（复用新鲜解码产物）' : ''}】\n` + capText(r.text) }
       } catch (error) {
         return { ok: false, text: '错误：' + (error instanceof Error ? error.message : String(error)) }
       }
@@ -4352,7 +4539,8 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
       properties: {
         action: { type: 'string', enum: ['list', 'set', 'check'], description: 'list 只读列表；set 写新文件；check 只读校验' },
         file: { type: 'string', description: '工程 .dpa 路径（set 时是原件，check 时是改后文件）' },
-        output: { type: 'string', description: 'set 必填：写出路径，必须不等于原件；原始工程保留不动' },
+        output: { type: 'string', description: 'set 必填：写出路径，必须不等于原件（含别名联接）；默认不覆盖已存在文件，原始工程保留不动' },
+        overwrite: { type: 'boolean', description: '可选：输出路径已有文件时是否允许覆盖，默认 false（已存在则拒写并提示）；首次写新文件无需设置。设 true 也只覆盖非原件的同名输出。' },
         changes: {
           type: 'array',
           description: 'set 必填：修改计划；每项 {screen:画面序号或画面名, element:元件序号从1起, fields:{WriteVar:"%<地址>"}}；值可写短地址保留原前缀，或完整连接地址；null 或空串表示清空为 None',
@@ -4399,8 +4587,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         }
         if (args.action !== 'set') throw new Error('action 只能是 list／set／check')
         if (!args.output) throw new Error('set 需要 output：新文件路径，原件保留不动')
-        const out = resolve(args.output)
-        if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于原件；工具只写新文件')
+        const out = checkEditOutput(abs, args.output, args.overwrite === true, '原件')
         if (!Array.isArray(args.changes) || args.changes.length === 0) throw new Error('set 需要非空 changes 数组')
         const tmp = midTempDir(exec, 'dsh-dpa-edit-')
         try {
@@ -4417,17 +4604,21 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     },
   })
 
-  // ── 工具：改后容器体检（就地改工程必跑）──
+  // ── 工具：改后体检与等价编译静态校验（mode 选择范围，默认容器体检保持原行为）──
   ctx.tools.register({
     name: 'codesys-edit-check',
-    description: '改完 .project 后的容器体检：核对 zip 条目名序列、压缩方式、条目属性是否与基线一致，并列出与基线字节不同的条目；同时查软件实开标记 openable，只有 codesys-open-check 对当前这份文件真实打开通过并写入 true 才通过。重写 zip 时换了压缩方式、改了条目属性、或改错了对象，都在这里露出来。就地改工程时把改前副本传给 baseline。',
+    description: '改后体检与静态校验：mode=container（默认）核 zip 条目序列/压缩方式/条目属性与 openable 实开标记；mode=full 跑全部静态改后检查项（结构、对象成对、任务调用、持久变量、地址交叉、标识符、变量集合等）；mode=static 对 .project 或已解码目录做等价编译静态校验（结构体成员、调用存在性、地址唯一、数组越界、未声明符号）。openable 项须先由 codesys-open-check 对当前文件实开通过。',
     parameters: {
       type: 'object',
       properties: {
-        file: { type: 'string', description: '改后的 .project 路径' },
-        baseline: { type: 'string', description: '改前副本（基线），必填' },
+        file: { type: 'string', description: '改后的 .project 路径（mode=static 时也接受含 pous 的已解码目录）。' },
+        baseline: { type: 'string', description: '改前副本（基线）路径。mode=container 必填；mode=full 可选，给了自动做本次新增/基线已有差集。' },
+        mode: { type: 'string', enum: ['container', 'full', 'static'], description: '可选：检查范围，默认 container。' },
+        orig: { type: 'string', description: '可选：仅 mode=full 用，原件 .project 路径；给了才比对原件指纹、变量集合与新增对象写法。' },
+        only: { type: 'string', description: '可选：逗号分隔的检查项名（如 persistent,addrspan 或 semantic），覆盖当前 mode 的检查范围。' },
+        decoded: { type: 'string', description: '可选：已解码产物目录路径；传给脚本 --decoded 供 semantic 检查项核对索引（常配 only=semantic 使用）。' },
       },
-      required: ['file', 'baseline'],
+      required: ['file'],
       additionalProperties: false,
     },
     output: {
@@ -4443,13 +4634,54 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     async execute(args, exec) {
+      const sig = exec && exec.signal ? exec.signal : undefined
+      const mode = args.mode ? String(args.mode) : 'container'
       try {
-        const { abs, dir, kind } = requireProject(args.file, '用法: codesys-edit-check{file=<改后工程>, baseline=<改前副本>}')
+        if (mode === 'static') {
+          const raw = String(args.file ?? '').trim()
+          const abs = resolve(raw)
+          if (!existsSync(abs)) throw new Error(`路径不存在: ${raw}`)
+          let pousDir = ''
+          let tmp = ''
+          try {
+            if (statSync(abs).isDirectory()) {
+              pousDir = existsSync(join(abs, 'pous')) ? join(abs, 'pous') : abs
+            } else {
+              if (!/\.project$/i.test(abs)) throw new Error('mode=static 只支持 .project 文件或已解码目录')
+              const ws = exec?.agent?.session?.header?.cwd
+              const baseDir = ws ? join(ws, '_中间文件') : tmpdir()
+              mkdirSync(baseDir, { recursive: true })
+              tmp = mkdtempSync(join(baseDir, 'plc-st-check-'))
+              const dec = await runPy(ctx, 'read_project.py', [abs, tmp], dirname(abs), sig, exec)
+              if (!dec.ok) return { ok: false, text: '静态校验前的解码失败：\n' + dec.text }
+              pousDir = join(tmp, 'pous')
+              if (!existsSync(pousDir)) return { ok: false, text: '静态校验前的解码未产出 pous 目录：\n' + dec.text }
+            }
+            const r = await runPy(ctx, 'check_project.py', [pousDir], dirname(abs), sig, exec)
+            return { ok: r.ok, text: r.text }
+          } finally {
+            if (tmp) { try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结论 */ } }
+          }
+        }
+        if (mode !== 'container' && mode !== 'full') throw new Error(`不支持的 mode: ${mode}（可选 container / full / static）`)
+        const { abs, dir, kind } = requireProject(args.file, '用法: codesys-edit-check{file=<改后工程>, baseline=<改前副本>, mode?}')
         if (kind === 'dvp') throw new Error('仅支持 .project（CoDeSys V3.5）工程')
-        const base = resolve(args.baseline)
-        if (!existsSync(base)) throw new Error(`基线不存在: ${args.baseline}`)
-        const r = await runPy(ctx, 'check_edit.py', [abs, '--baseline', base, '--only', 'zip-format,openable'], dir,
-          exec && exec.signal ? exec.signal : undefined, exec)
+        const base = typeof args.baseline === 'string' && args.baseline.trim() ? resolve(args.baseline.trim()) : ''
+        if (mode === 'container' && !base) throw new Error('mode=container 需要 baseline（改前副本路径）')
+        if (base && !existsSync(base)) throw new Error(`基线不存在: ${args.baseline}`)
+        const orig = typeof args.orig === 'string' && args.orig.trim() ? resolve(args.orig.trim()) : ''
+        if (orig && !existsSync(orig)) throw new Error(`原件不存在: ${args.orig}`)
+        const only = typeof args.only === 'string' ? args.only.trim() : ''
+        if (only && !/^[A-Za-z0-9_,\-\s]+$/.test(only)) throw new Error('only 只接受检查项名（字母、数字、连字符与逗号）')
+        const argv = [abs]
+        if (base) argv.push('--baseline', base)
+        if (orig) argv.push('--orig', orig)
+        const onlyList = only || (mode === 'container' ? 'zip-format,openable' : '')
+        if (onlyList) argv.push('--only', onlyList)
+        const decodedDir = typeof args.decoded === 'string' && args.decoded.trim() ? resolve(args.decoded.trim()) : ''
+        if (decodedDir && !existsSync(decodedDir)) throw new Error(`已解码目录不存在: ${args.decoded}`)
+        if (decodedDir) argv.push('--decoded', decodedDir)
+        const r = await runPy(ctx, 'check_edit.py', argv, dir, sig, exec)
         return { ok: r.ok, text: r.text }
       } catch (error) {
         return { ok: false, text: (error instanceof Error ? error.message : String(error)) + '\n\n' + FEEDBACK_HINT }
@@ -4573,8 +4805,11 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
       try {
         const r = await openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-open-check-', scriptName: 'open_check.py', orig: args.orig })
         if (r.opened) {
-          writeOpenMarker(abs, true)
-          return { ok: true, openable: true, classification: 'opened', text: `✅ 软件自己打开通过：${basename(abs)}\n编辑器：${exe}\nprofile：${profile}\n标记：openable=true（已按当前文件内容登记，check_edit.py 的 openable 项可判过）` }
+          const mk = writeOpenMarker(abs, true)
+          const markLine = mk.ok
+            ? '标记：openable=true（已按当前文件内容登记，check_edit.py 的 openable 项可判过）'
+            : `标记写入失败：${mk.error}（实开本身通过，但未登记标记；体检的 openable 项仍不过，请检查标记目录写权限）`
+          return { ok: mk.ok, openable: true, classification: 'opened', text: `✅ 软件自己打开通过：${basename(abs)}\n编辑器：${exe}\nprofile：${profile}\n${markLine}` }
         }
         writeOpenMarker(abs, false)
         const reason = r.blockedReason ? `\n归因：${r.blockedReason}` : ''
@@ -4632,8 +4867,9 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
         try {
           const r = await openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs: timeout, tmpPrefix: 'dsh-plc-hidden-open-', scriptName: 'open_check.py', orig: args.orig })
           if (r.opened) {
-            writeOpenMarker(abs, true)
-            return { ok: true, classification: 'opened', text: `✅ 隐藏窗口实开通过：${basename(abs)}（LeadSys Studio）\n方式：LeadSys Studio --noUI 无界面打开临时副本，不创建可见窗口\n编辑器：${exe}\nprofile：${profile}\n标记：openable=true` }
+            const mk = writeOpenMarker(abs, true)
+            const markLine = mk.ok ? '标记：openable=true' : `标记写入失败：${mk.error}（实开本身通过，但未登记标记，后续体检 openable 项不过）`
+            return { ok: mk.ok, classification: 'opened', text: `✅ 隐藏窗口实开通过：${basename(abs)}（LeadSys Studio）\n方式：LeadSys Studio --noUI 无界面打开临时副本，不创建可见窗口\n编辑器：${exe}\nprofile：${profile}\n${markLine}` }
           }
           writeOpenMarker(abs, false)
           const reason = r.blockedReason ? `\n归因：${r.blockedReason}` : ''
@@ -4809,8 +5045,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     }
     if (action === 'add-network') {
       if (!args.output) throw new Error('add-network 需要 output：新文件路径，原件保留不动')
-      const out = resolve(args.output)
-      if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
+      const out = checkEditOutput(abs, args.output, args.overwrite === true, '输入')
       if (!Number.isInteger(args.templateRow) || args.templateRow < 1) {
         throw new Error('add-network 需要 templateRow：模板行号（1 起，先用 action=rows 查看各行起始列/步号）')
       }
@@ -4850,8 +5085,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
       let out = ''
       if (!dryRun) {
         if (!args.output) throw new Error('add-rung 非 dry-run 需要 output：新文件路径，原件保留不动')
-        out = resolve(args.output)
-        if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
+        out = checkEditOutput(abs, args.output, args.overwrite === true, '输入')
       }
       if (args.insertAfterRow !== undefined && (!Number.isInteger(args.insertAfterRow) || args.insertAfterRow < 1)) {
         throw new Error('insertAfterRow 必须是 1 起行号（插在该行之后；默认插在 END 行之前）')
@@ -4878,8 +5112,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     }
     if (action !== 'set-comment' && action !== 'patch-records') throw new Error('action 只能是 list／rows／set-comment／patch-records／add-network／add-rung／address／check')
     if (!args.output) throw new Error(`${action} 需要 output：新文件路径，原件保留不动`)
-    const out = resolve(args.output)
-    if (out.toLowerCase() === abs.toLowerCase()) throw new Error('输出路径不能等于输入；工具只写新文件')
+    const out = checkEditOutput(abs, args.output, args.overwrite === true, '输入')
     const tmp = midTempDir(exec, 'dsh-dvp-edit-')
     try {
       if (action === 'set-comment') {
@@ -4935,14 +5168,15 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
 
   ctx.tools.register({
     name: 'dvp-edit',
-    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；rows 列出各行起始列、列数与起始步号（1 起）；address 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y10↔8）；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；add-network 按同构行模板新增一条网络：克隆 templateRow 行插到 insertAfterRow 之后（默认 END 前），同步更新行表步号与头部已用格子字节数，可只在新增行内换格、可同时写批注；add-rung 指令级新增一条网络：位触点（LD/LDI/AND/ANI，M/X/Y/T）或边沿触点（LDP/ANDP/LDF/ANDF）＋OUT/SET/RST 线圈（M/Y）直接给显示地址，自动生成 5 字节记录并按步数插入，支持 dryRun 与批注；check 对照基线做静态结构检查、逐行步数与变更范围核对。不支持在已有行内插列/删列、移动或删除行、改头部其它字段。永远 output≠file，原件保留；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
+    description: '台达 WPLSoft .dvp 受控直改（实验性，不启动软件）。action=list 只读定位头部已用格子字节数/列数/行表/Device Comment；rows 列出各行起始列、列数与起始步号（1 起）；address 校验显示地址并换算内部值（X/Y 八进制，拒收 8/9；Y10↔8）；set-comment 只改 GBK 明文设备批注 [地址$&批注] 并输出新文件；patch-records 只按精确 5 字节十六进制旧/新记录等长换格，命中数不符就拒写；add-network 按同构行模板新增一条网络：克隆 templateRow 行插到 insertAfterRow 之后（默认 END 前），同步更新行表步号与头部已用格子字节数，可只在新增行内换格、可同时写批注；add-rung 指令级新增一条网络：位触点（LD/LDI/AND/ANI，M/X/Y/T）或边沿触点（LDP/ANDP/LDF/ANDF）＋OUT/SET/RST 线圈（M/Y）直接给显示地址，自动生成 5 字节记录并按步数插入，支持 dryRun 与批注；check 对照基线做静态结构检查、逐行步数与变更范围核对。不支持在已有行内插列/删列、移动或删除行、改头部其它字段。永远 output≠file（含别名联接），原件保留；输出已有同名文件时须 overwrite=true 才覆盖（默认拒写）；不等同 WPLSoft 可打开/编译/运行；软件实开验证用 plc-hidden-open（隐藏窗口）。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'rows', 'address', 'set-comment', 'patch-records', 'add-network', 'add-rung', 'check'], description: '操作类型' },
         file: { type: 'string', description: '目标 .dvp 路径（address 动作可不填；其余动作必填）' },
         address: { type: 'string', description: 'address：显示地址，如 Y10、M0、D100；X/Y 按八进制校验' },
-        output: { type: 'string', description: 'set-comment／patch-records／add-network 必填；add-rung 非 dryRun 必填：输出的新 .dvp，必须不等于 file' },
+        output: { type: 'string', description: 'set-comment／patch-records／add-network 必填；add-rung 非 dryRun 必填：输出的新 .dvp，必须不等于 file（含别名联接）；默认不覆盖已存在文件' },
+        overwrite: { type: 'boolean', description: '可选：输出路径已有文件时是否允许覆盖，默认 false（已存在则拒写并提示）；首次写新文件无需设置。设 true 也只覆盖非原件的同名输出。' },
         updates: { type: 'object', additionalProperties: { type: 'string' }, description: 'set-comment／add-network／add-rung：{地址: 批注文本}，如 {"D100":"延时设定"}；文本单行且 GBK 可编码，空串删除已有地址批注' },
         changes: {
           type: 'array',
@@ -5198,7 +5432,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
 
   ctx.commands.register({
     name: 'codesys-verify',
-    description: '静态体检一个 .project 工程：记录容器结构、对象成对、任务调用项、持久变量三处一致、空 VAR 段、新增对象写法；给第二个参数（原件）时再比对变量集合与新增对象是否由软件自己写出（.dvp 暂不支持校验）',
+    description: '改后记录与容器体检（17 项检查；结构体/调用的等价编译静态校验用 /codesys-check 或工具 codesys-edit-check 的 mode=static）：查记录容器结构、对象成对、任务调用项、持久变量三处一致、空 VAR 段、新增对象写法；给第二个参数（原件）时再比对变量集合与新增对象是否由软件自己写出（.dvp 暂不支持）',
     input: { hint: '<改后.project 路径> [原件.project 路径]' },
     handler: async ({ rawInput, signal, agent }) => {
       const parts = splitArgs(rawInput)
@@ -5360,7 +5594,7 @@ async function openProjectCheck(ctx, exec, { abs, exe, profile, timeoutMs, tmpPr
     list: () => Promise.resolve(SKILLS.map(s => ({
       name: s.name,
       description: s.description,
-      invocation: { modelInvocable: false, userInvocable: true },
+      invocation: { modelInvocable: s.modelInvocable === true, userInvocable: true },
       provider: 'plc-decode',
       source: 'bundled',
       resourceBase: { kind: 'directory', path: new URL('./assets/', import.meta.url).pathname },
@@ -5381,3 +5615,5 @@ export const _smartDiff = smartDiff
 export const _decodeSmartPouStructure = decodeSmartPouStructure
 export const _conflictReport = conflictReport
 export const _identify = identify
+export const _defaultArchiveDir = defaultArchiveDir
+export const _isArchiveFreshForSource = isArchiveFreshForSource

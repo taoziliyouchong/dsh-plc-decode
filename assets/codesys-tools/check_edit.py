@@ -6,7 +6,7 @@
 
 给 --orig 时还做两件事：
   1. 目标路径不得等于原件——改动只许落在复制出来的工作副本上；
-  2. 比对原件指纹——首次记下 sha256 存进原件同目录的 .orig-fp.json，
+  2. 比对原件指纹——首次记下内容指纹存进工作区 _中间文件/orig-fp 目录（不写原件目录），
      以后每次核对，对不上就说明原件已被改动。
 
 用法：
@@ -92,33 +92,50 @@ def fingerprint(path):
     return {'sha256': h.hexdigest(), 'size': st.st_size, 'mtime': int(st.st_mtime)}
 
 
+def orig_fp_path(orig):
+    """原件指纹记录路径：放工作区中间目录（或系统临时目录兜底），绝不写原件所在目录。"""
+    key = hashlib.sha256(os.path.normcase(os.path.abspath(orig)).encode('utf-8')).hexdigest()[:24]
+    mid = os.environ.get('PLCDECODE_MIDDLE_DIR')
+    base = os.path.join(mid, 'orig-fp') if mid else os.path.join(tempfile.gettempdir(), 'plc-decode-orig-fp')
+    return os.path.join(base, key + '.json')
+
+
 def check_orig_untouched(orig, fails, notes):
-    """原件与基线比对；没有基线就建一条。基线存在原件同目录的 .orig-fp.json。"""
+    """原件与上次指纹比对；首次记录到中间目录。兼容只读旧版原件旁的 .orig-fp.json。"""
     cur = fingerprint(orig)
-    fp_path = os.path.join(os.path.dirname(os.path.abspath(orig)), FP_NAME)
-    key = os.path.abspath(orig).lower()
-    base = {}
-    if os.path.exists(fp_path):
+    fp_path = orig_fp_path(orig)
+    stored = None
+    if os.path.isfile(fp_path):
         try:
             with open(fp_path, encoding='utf-8') as f:
-                base = json.load(f)
+                stored = (json.load(f) or {}).get('sha256')
         except (ValueError, OSError):
-            base = {}
-    if key in base:
-        if base[key]['sha256'] != cur['sha256']:
-            fails.append('原件已被改动：基线 %s…，现在 %s…（%s）'
-                         % (base[key]['sha256'][:12], cur['sha256'][:12], orig))
+            stored = None
+    if not stored:
+        legacy = os.path.join(os.path.dirname(os.path.abspath(orig)), FP_NAME)
+        if os.path.isfile(legacy):
+            try:
+                with open(legacy, encoding='utf-8') as f:
+                    entry = (json.load(f) or {}).get(os.path.abspath(orig).lower())
+                if isinstance(entry, dict) and entry.get('sha256'):
+                    stored = entry['sha256']
+            except (ValueError, OSError):
+                pass
+    if stored:
+        if stored != cur['sha256']:
+            fails.append('原件已被改动：基线 %s…，现在 %s…（%s）' % (stored[:12], cur['sha256'][:12], orig))
         else:
-            notes.append('原件未被改动（sha256 %s…，与基线一致）' % cur['sha256'][:12])
-    else:
-        base[key] = cur
-        try:
-            with open(fp_path, 'w', encoding='utf-8') as f:
-                json.dump(base, f, ensure_ascii=False, indent=2)
-            notes.append('原件基线已建立（sha256 %s…）；下次起每次体检比对'
-                         % cur['sha256'][:12])
-        except OSError as e:
-            notes.append('基线写不进（%s），本次跳过原件指纹比对' % e)
+            notes.append('原件未被改动（内容指纹一致）')
+        return
+    try:
+        os.makedirs(os.path.dirname(fp_path), exist_ok=True)
+        tmp = fp_path + '.tmp-%d' % os.getpid()
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'path': os.path.abspath(orig), 'sha256': cur['sha256']}, f, ensure_ascii=False)
+        os.replace(tmp, fp_path)
+        notes.append('原件指纹基线已记录（不写原件目录）；下次起每次体检比对')
+    except OSError as e:
+        notes.append('⚠ 原件指纹基线写不进（%s）：本次未核对原件是否被改动，请检查工作区权限' % e)
 
 
 def load(path):

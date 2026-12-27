@@ -181,7 +181,14 @@ def main():
         res['reason'] = '%s 已在运行；为避免影响当前桌面与已打开实例，先关闭它再做隐藏检查' % spec['label']
         print(json.dumps(res, ensure_ascii=False))
         return
-    work = tempfile.mkdtemp(prefix='dsh-hmi-hidden-open-')
+    _mid = os.environ.get('PLCDECODE_MIDDLE_DIR')
+    _root = os.path.join(_mid, 'hmi-hidden-open-work') if _mid else None
+    if _root:
+        try:
+            os.makedirs(_root, exist_ok=True)
+        except OSError:
+            _root = None
+    work = tempfile.mkdtemp(prefix='dsh-hmi-hidden-open-', dir=_root)
     target = ''
     try:
         if spec['copy'] == 'dir':

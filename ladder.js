@@ -12,7 +12,7 @@
  * 只读输入 + 可选写出文本文件；不改动任何工程文件。
  */
 
-import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync, renameSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -30,10 +30,18 @@ const OFF_TEXT = '梯形图功能未开启。开启：/ladder on（立即生效�
 let ladderOn = false
 
 function readState() {
-  try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')) } catch { return {} }
+  try { return JSON.parse(readFileSync(STATE_FILE, 'utf8')) }
+  catch (e) {
+    if (e && e.code !== 'ENOENT') { try { renameSync(STATE_FILE, STATE_FILE + '.corrupt-' + Date.now() + '.bak') } catch { /* 忽略 */ } }
+    return {}
+  }
 }
 function patchState(patch) {
-  try { writeFileSync(STATE_FILE, JSON.stringify({ ...readState(), ...patch }), 'utf8') } catch { /* 状态写不进去不影响渲染 */ }
+  const tmp = STATE_FILE + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8)
+  try {
+    writeFileSync(tmp, JSON.stringify({ ...readState(), ...patch }), 'utf8')
+    renameSync(tmp, STATE_FILE)
+  } catch { /* 状态写不进去不影响渲染；失败时旧文件保持原样 */ }
 }
 function setLadderOn(v) { ladderOn = Boolean(v); patchState({ enabled: ladderOn }) }
 export function ladderEnabled() { return ladderOn }
@@ -49,8 +57,21 @@ export function maybeLadderHint() {
 
 /* ---------- 台达：先跑解码器拿结构化指令表，再画图（数据源与报告同一份） ---------- */
 const PY = 'python'
+let pyAbsRunner = null
 const DVP_DECODER = join(dirname(fileURLToPath(import.meta.url)), 'assets', 'codesys-tools', 'dvp_decode.py')
 let CTX = null
+/** 中间文件临时目录：有会话工作区时放 <工作区>\_中间文件\plc-decode，用完删除；否则落系统临时目录。 */
+function midTempDir(exec, prefix) {
+  const ws = exec?.agent?.session?.header?.cwd
+  if (typeof ws === 'string' && ws.trim()) {
+    const root = join(ws, '_中间文件', 'plc-decode')
+    try {
+      mkdirSync(root, { recursive: true })
+      return mkdtempSync(join(root, prefix))
+    } catch { /* 退回系统临时目录 */ }
+  }
+  return mkdtempSync(join(tmpdir(), prefix))
+}
 function psq(v) { return `'${String(v).replace(/'/g, "''")}'` }
 let SHELL_EXE = null
 /** 回退用的 PowerShell：优先 pwsh（7），其次 pwsh.exe，最后本机一定有的 Windows PowerShell 5.1。 */
@@ -64,6 +85,14 @@ function pickShell() {
   return SHELL_EXE
 }
 async function runPy(script, argv, workdir, exec) {
+  if (typeof pyAbsRunner === 'function') {
+    try {
+      const text = await pyAbsRunner(CTX, script, argv, workdir, exec?.signal, exec)
+      return { out: String(text ?? '').trim(), err: '', exitCode: 0 }
+    } catch (error) {
+      return { out: '', err: error instanceof Error ? error.message : String(error), exitCode: 1 }
+    }
+  }
   const command = `$env:PYTHONIOENCODING='utf-8'; & ${PY} ${psq(script)} ${argv.map(psq).join(' ')}`
   if (CTX?.shell?.resolve && CTX?.shell?.execute) {
     const policy = CTX?.sandboxPolicy && exec?.agent ? CTX.sandboxPolicy.resolve({ session: exec.agent.session }) : undefined
@@ -84,10 +113,13 @@ async function runPy(script, argv, workdir, exec) {
 }
 async function decodeDvpToJson(file, exec) {
   const abs = resolve(file)
-  const dir = mkdtempSync(join(tmpdir(), 'dvp-il-'))
+  const dir = midTempDir(exec, 'dvp-il-')
   const json = join(dir, 'insts.json')
   const r = await runPy(DVP_DECODER, [abs, '--json', json], dirname(abs), exec)
-  if (r.exitCode !== 0) throw new Error(`DVP 解码失败（退出码 ${r.exitCode}）：${r.err || r.out}`)
+  if (r.exitCode !== 0) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { /* 忽略清理失败 */ }
+    throw new Error(`DVP 解码失败（退出码 ${r.exitCode}）：${r.err || r.out}`)
+  }
   return json
 }
 
@@ -106,7 +138,8 @@ function render(spec) {
 }
 
 /** 注册工具、命令与内置技能（默认关闭；关着时工具只回一行开启提示）。 */
-export function apply(ctx, config = {}) {
+export function apply(ctx, config = {}, opts = {}) {
+  if (typeof opts.runPyAbs === 'function') pyAbsRunner = opts.runPyAbs
   CTX = ctx
   const st = readState()
   ladderOn = typeof st.enabled === 'boolean' ? st.enabled : config.ladder === true
@@ -245,13 +278,18 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) {
       const json = await decodeDvpToJson(String(args.file ?? '').trim(), exec)
-      const text = await dvpLadder({
-        json,
-        from: args.from,
-        to: args.to,
-        title: args.title,
-        outFile: String(args.outFile ?? '').trim() || undefined,
-      })
+      let text
+      try {
+        text = await dvpLadder({
+          json,
+          from: args.from,
+          to: args.to,
+          title: args.title,
+          outFile: String(args.outFile ?? '').trim() || undefined,
+        })
+      } finally {
+        try { rmSync(dirname(json), { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
+      }
       const outFile = String(args.outFile ?? '').trim()
       if (outFile) return { ok: true, text: `${text}\n（已写入 ${resolve(outFile)}）` }
       return { ok: true, text }
@@ -297,13 +335,18 @@ export function apply(ctx, config = {}) {
     name: 'ladder-dvp',
     description: '.dvp 工程 → 盒式文字梯形图（自动出图，无需 spec）',
     input: { hint: '<工程.dvp> [起行] [止行] [输出.txt]' },
-    handler: async ({ rawInput }) => {
+    handler: async ({ rawInput, agent, signal }) => {
       try {
         const parts = String(rawInput ?? '').trim().split(/\s+/).filter(Boolean)
         if (!parts.length) throw new Error('用法: /ladder-dvp <工程.dvp> [起行] [止行] [输出.txt]')
         const [file, from, to, out] = parts
-        const json = await decodeDvpToJson(file)
-        const text = await dvpLadder({ json, from, to, outFile: out })
+        const json = await decodeDvpToJson(file, { agent, signal })
+        let text
+        try {
+          text = await dvpLadder({ json, from, to, outFile: out })
+        } finally {
+          try { rmSync(dirname(json), { recursive: true, force: true }) } catch { /* 临时目录清理失败不影响结果 */ }
+        }
         return { kind: 'success', text: out ? `${text}\n（已写入 ${resolve(out)}）` : text }
       } catch (error) {
         return { kind: 'error', text: error instanceof Error ? error.message : String(error) }

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PLC and HMI project decoder",
+    "description": "Decode CoDeSys, Delta DVP, Siemens S7-200 SMART, and Omron CX-Programmer PLC projects and common HMI projects into readable code, text ladders, semantic indexes, and structured tables, with controlled edits, post-edit checks, and a sidebar program viewer.",
+    "detail": "docs/DETAIL.en.md"
+  }
+}

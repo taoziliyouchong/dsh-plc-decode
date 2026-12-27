@@ -1,12 +1,14 @@
 {
   "name": "dsh-plc-decode",
-  "version": "0.5.4",
-  "description": "在 DSH 里读并受控修改工控工程：把 CoDeSys、台达、西门子 S7-200 SMART、欧姆龙 CX-Programmer 的 PLC 工程（.project/.dvp/.smart/.smartlib/.cxp/.cxt）与常见触摸屏工程解成可读报告、语义导航与结构化表，程序还能在侧栏按块速览；三个解码程序都能部分改——CoDeSys .project 改文本/声明/记录/变量、加 Action 与地址比较，plc-trace 追溯输出条件、plc-scan-check 做任务读写审计、语义化 diff 看对象与语句变化；台达 .dvp 改设备批注、等长程序格、按模板新增网络或按显示地址 add-rung 指令级新增（触点/边沿触点＋OUT/SET/RST 线圈，并联/比较/定时器/盒明确拒写并指向模板），并校验 X/Y 八进制地址与逐行步数，dvp-signal-map 列编码器窗/工位取位/条件位/空闲地址；西门子 .smart 写批注、加 VW 标签、改 LAD 触点与常量、克隆或按模板加 rung，smart-trace 追溯输出条件、smart-scan-check 做读写审计、smart-diff-project 出语义摘要；欧姆龙解码另出 语义索引.json（符号/梯级/助记符级读写点）；可直改 .dpa 地址，扫描回写 FStudio／WinCC／EBpro 文本表与标签库。规范、参考实现与改后体检随包，默认只写新文件、原件保留（EBpro 就地写回自动留 .bak）；隐藏窗口实开，能否打开或编译由人确认。",
+  "version": "0.5.5",
+  "description": "在 DSH 里解码 CoDeSys、台达 DVP、西门子 S7-200 SMART、欧姆龙 CX-Programmer 的 PLC 工程与常见触摸屏工程，产出可读代码、文字梯形图、语义索引与结构化表，并提供受控修改、改后体检、软件隐藏实开验证与侧栏程序速览。",
+  "icon": "assets/icon-180.png",
   "type": "module",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./view/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
@@ -20,6 +22,8 @@
     "!**/__pycache__/**",
     "!**/*.pyc",
     "scripts",
+    "locale",
+    "docs",
     "README.md",
     "README.en.md",
     "LICENSE"
@@ -28,6 +32,7 @@
     "node": "^22.19.0 || >=24.0.0",
     "dsh": ">=0.3.0-rc.2"
   },
+  "os": ["win32"],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

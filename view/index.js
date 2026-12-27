@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DECODE_ROOT, findProject, invalidateScan, projectUnits, relativeTo, scanWorkspace } from './scan.js'
-import { platformOf } from '../assets/platform.mjs'
+import { platformOf, archiveDirFor, writeSourceRecord } from '../assets/platform.mjs'
 import { programLines } from './lad.js'
 import { projectTree } from './tree.js'
 import { ADDRESS_INDEX_NAME, QUICKREAD_NAME, buildCodesysQuickRead, buildQuickRead } from '../assets/dvp-quickread.mjs'
@@ -379,18 +379,9 @@ function scanCandidates(root) {
  * @param {string} root - 工作区绝对路径。
  * @returns {{ name: string, out: string }} 目录名与绝对路径。
  */
-function archiveDirOf(projectPath, root) {
-  const dir = dirname(projectPath)
-  const stem = basename(projectPath, extname(projectPath))
-  const folder = basename(dir)
-  let name = folder || stem
-  try {
-    const siblings = readdirSync(dir).filter(entry => /\.(smart|smartlib|dvp|project)$/i.test(entry))
-    if (siblings.length > 1) name = `${folder}_${stem}`
-  } catch (_missing) {
-    /* 读不到目录就退回文件名 */
-  }
-  return { name, out: join(archiveRootOf(root), platformOf(projectPath), name) }
+export function archiveDirOf(projectPath, root) {
+  const out = archiveDirFor(projectPath, archiveRootOf(root))
+  return { name: basename(out), out }
 }
 
 /**
@@ -801,6 +792,7 @@ function handleDecode(ctx, url, res) {
     sendJson(res, 200, { ok: false, error: '速览还没生成；自动打开不会触发解码', reused: false })
     return
   }
+  const stBefore = statSync(projectPath)
   runDecode(ctx, projectPath, target.out, isDvp, root).then(async (result) => {
     if (!result.ok) {
       sendJson(res, 500, { ok: false, error: result.text })
@@ -814,6 +806,7 @@ function handleDecode(ctx, url, res) {
       sendJson(res, 500, { ok: false, error: built.text })
       return
     }
+    writeSourceRecord(target.out, projectPath, stBefore)
     const speed = relativeTo(root, speedFile)
     try {
       rmSync(join(target.out, LEGACY_SPEEDVIEW_NAME), { force: true })

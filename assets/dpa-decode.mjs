@@ -5,7 +5,7 @@
  * 正文：gzip 解开后 41 字节文件头 + 异或 0x64 的 INI 文本
  *   - 节 = [名] + key=value 行；*Len* 类键后跟 N 字节内嵌块（UTF-16 文本 / GBK 串 / 宏）
  *   - [Picture]：Size=N 后是图片库，每条 44 字节头 + w*h*4 BGRA
- *   - 数字前缀节（如 [100_SRAM_DATA]）：二进制载荷，工程里常是一整个 SQLite 库
+ *   - 数字前缀节（如 [100_SRAM_DATA]）：二进制载荷，本项目里是一整个 SQLite 库
  *   - 元件记录尾部还跟一小段二进制（未定语义），原样导出
  *
  * 用法: node dpa-decode.mjs <工程.dpa> <输出目录>
@@ -381,12 +381,17 @@ const elByType = new Map()
 for (const el of elements) { const k = `Type${el.type}/SubType${el.subType}`; elByType.set(k, (elByType.get(k) || 0) + 1) }
 const addrTop = [...addrMap.entries()].sort((a, b) => (b[1].read + b[1].write) - (a[1].read + a[1].write)).slice(0, 20)
 
-// 控件地址体检：在解码阶段先查DIAScreen会拒绝的读写地址。
-// ① 出现的ReadVar/WriteVar/ReadVar2/WriteVar2不得为None或空，且必须是完整地址（连接前缀@字/位地址）；
-//    口令/登录类系统功能控件的 WriteVar 是系统动作名（如 SetUserPassword、Login），不是 PLC 地址：
-//    单列为“系统功能”，不计地址错误，避免把正常工程误报成损坏；
-// ② 按元件职责要求主地址：Type2/SubType1状态指示必须有读地址；Type1/SubType3、4保持型写入按钮必须有写地址；
-//    Type6/SubType1数值输入至少有读或写地址；Type1/SubType10纯换画面键、Type10静态文字无地址正常。
+// 控件地址体检：在解码阶段先查DIAScreen会拒绝的读写地址，区分设备地址、屏内部地址、系统动作与非法格式。
+// ① 外部设备地址：连接前缀@字/位地址（如 {EtherLink1}1@%MX250.0）；
+// ② 屏内部地址（合法，不是 PLC 地址，不必出现在 PLC 声明里）：
+//    $n/$n.b（DIAScreen 手册内部寄存器 n 0~199999，位 0~15）、
+//    $Mn/$Mn.b、$EMLn/$EMLn.b（断电保持内部寄存器 n 0~4999，位 0~15）、
+//    *$n（间接寻址 0~199999）、*D$n（间接双字 0~199998）、
+//    EM0~EM15 的 EMg_n/EMg_n.b（n 0~268435455，位 0~15）；
+// ③ 口令/登录类系统功能控件的 WriteVar 是系统动作名（如 SetUserPassword、Login），只按已核实的元件职责放行；
+// ④ 其它字符串（未知前缀、拼写错误、内部地址越界）仍按错误报；空/None 且控件必须有地址也报错。
+// 按元件职责要求主地址：Type2/SubType1状态指示必须有读地址；Type1/SubType3、4保持型写入按钮必须有写地址；
+// Type6/SubType1数值输入至少有读或写地址；Type1/SubType10纯换画面键、Type10静态文字无地址正常。
 const ADDRESS_RE = /^\{[^}\r\n]+\}\d+@%?[A-Za-z]+\d+(?:\.\d+)?$/
 // 只列有实证的系统动作；限定元件职责与写字段，避免把普通元件的拼写错误当成系统功能放行。
 const SYSTEM_ACTION_WRITES = new Map([
@@ -394,10 +399,26 @@ const SYSTEM_ACTION_WRITES = new Map([
   ['1/7', new Set(['Login'])],           // 登录按钮
 ])
 const isSystemAction = (role, field, v) => field === 'WriteVar' && !!SYSTEM_ACTION_WRITES.get(role)?.has(v)
-const auditRows = [], auditIssues = [], systemActions = []
+function checkInternalAddress(v) {
+  let m
+  const make = (kind, n, b, maxWord) => {
+    if (!Number.isSafeInteger(n) || n < 0 || n > maxWord) return { ok: false, kind, problem: `${kind}编号超出0~${maxWord}` }
+    if (b !== undefined && (b < 0 || b > 15)) return { ok: false, kind, problem: `${kind}位号超出0~15` }
+    return { ok: true, kind }
+  }
+  if ((m = /^\$EML(\d+)(?:\.(\d+))?$/.exec(v))) return make('断电保持内部寄存器($EML)', +m[1], m[2] === undefined ? undefined : +m[2], 4999)
+  if ((m = /^\$M(\d+)(?:\.(\d+))?$/.exec(v))) return make('断电保持内部寄存器($M)', +m[1], m[2] === undefined ? undefined : +m[2], 4999)
+  if ((m = /^\$(\d+)(?:\.(\d+))?$/.exec(v))) return make('内部寄存器($)', +m[1], m[2] === undefined ? undefined : +m[2], 199999)
+  if ((m = /^\*D\$(\d+)$/.exec(v))) return make('间接寻址双字寄存器(*D$)', +m[1], undefined, 199998)
+  if ((m = /^\*\$(\d+)$/.exec(v))) return make('间接寻址寄存器(*$)', +m[1], undefined, 199999)
+  if ((m = /^EM(0|1[0-5])_(\d+)(?:\.(\d+))?$/.exec(v))) return make('扩展内存(EM)', +m[2], m[3] === undefined ? undefined : +m[3], 268435455)
+  return null
+}
+const internalAddress = v => (typeof v === 'string' && v !== 'None') ? checkInternalAddress(v) : null
+const auditRows = [], auditIssues = [], systemActions = [], internalAddrs = []
 for (const el of elements) {
   const kv = new Map(el.rec.kv)
-  const valid = v => typeof v === 'string' && v !== 'None' && ADDRESS_RE.test(v)
+  const valid = v => typeof v === 'string' && v !== 'None' && (ADDRESS_RE.test(v) || checkInternalAddress(v)?.ok === true)
   for (const k of ['ReadVar', 'WriteVar', 'ReadVar2', 'WriteVar2']) {
     if (!kv.has(k)) continue
     const v = kv.get(k)
@@ -405,7 +426,10 @@ for (const el of elements) {
     if (!v || v === 'None') { auditIssues.push([el.screen.no, el.screen.name, el.no, role, k, v, '地址字段为空或None']); continue }
     if (!ADDRESS_RE.test(v)) {
       if (isSystemAction(role, k, v)) { systemActions.push([el.screen.no, el.screen.name, el.no, role, k, v]); continue }
-      auditIssues.push([el.screen.no, el.screen.name, el.no, role, k, v, '地址格式不合法']); continue
+      const internal = internalAddress(v)
+      if (internal?.ok) { internalAddrs.push([el.screen.no, el.screen.name, el.no, role, k, v, internal.kind]); continue }
+      if (internal) { auditIssues.push([el.screen.no, el.screen.name, el.no, role, k, v, internal.problem]); continue }
+      auditIssues.push([el.screen.no, el.screen.name, el.no, role, k, v, '地址格式不合法（不是设备地址，也不是屏内部地址）']); continue
     }
     auditRows.push([el.screen.no, el.screen.name, el.no, role, k, v])
   }
@@ -420,6 +444,7 @@ writeFileSync(join(outDir, '21-控件地址体检.tsv'), tsv([
   ['严重度', '画面序号', '画面名', '元件序号', 'Type/SubType', '字段', '值', '问题'],
   ...auditIssues.map(x => ['错误', x[0], x[1], x[2], x[3], x[4], x[5], x[6]]),
   ...systemActions.map(x => ['系统功能', x[0], x[1], x[2], x[3], x[4], x[5], '系统功能动作名（非PLC地址），不算错误']),
+  ...internalAddrs.map(x => ['屏内部地址', x[0], x[1], x[2], x[3], x[4], x[5], `屏内部地址（合法，非PLC地址）：${x[6]}`]),
   ...auditRows.map(r => ['通过', r[0], r[1], r[2], r[3], r[4], r[5], '']),
 ]), 'utf8')
 const md = [
@@ -441,16 +466,19 @@ const md = [
   '', '## 控件地址体检', '',
   auditIssues.length
     ? `- ❌ 发现问题 ${auditIssues.length} 条：` + auditIssues.map(x => `画面${x[0]}「${x[1]}」元件${x[2]}（Type${x[3]}）${x[4]}=${x[5] || '（无）'}：${x[6]}`).join('；')
-    : `- ✅ 通过：${auditRows.length} 个读写地址字段格式合法，需要主地址的元件均未缺失`,
+    : `- ✅ 通过：${auditRows.length} 个设备地址字段 + ${internalAddrs.length} 个屏内部地址字段合法，需要主地址的元件均未缺失`,
   ...(systemActions.length
     ? [`- 系统功能控件 ${systemActions.length} 条（非 PLC 地址、不计错误）：` + systemActions.map(x => `画面${x[0]}「${x[1]}」元件${x[2]}（Type${x[3]}）${x[4]}=${x[5]}`).join('；')]
+    : []),
+  ...(internalAddrs.length
+    ? [`- 屏内部地址 ${internalAddrs.length} 条（合法，非 PLC 地址）：` + internalAddrs.map(x => `画面${x[0]}「${x[1]}」元件${x[2]}（Type${x[3]}）${x[4]}=${x[5]}（${x[6]}）`).join('；')]
     : []),
   '', '## 地址（引用次数前 20）', '', '| 地址 | 屏读 | 屏写 | 其它 |', '|---|---|---|---|',
   ...addrTop.map(([a, v]) => `| ${a} | ${v.read} | ${v.write} | ${v.other} |`),
   '', '## 产物', '',
   '- `10-画面.tsv` / `11-元件.tsv` / `12-状态.tsv`：画面、元件、状态（文字、配色、字体）',
   '- `13-地址表.tsv` / `16-地址引用明细.tsv` / `15-变量映射.tsv`：地址统计与逐条引用',
-  '- `21-控件地址体检.tsv`：元件读写地址格式与必填检查（错误＋通过明细）',
+  '- `21-控件地址体检.tsv`：元件读写地址格式与必填检查（错误／系统功能／屏内部地址／通过）',
   '- `14-文字.tsv`：全部文字　`20-图片/`：图片库 PNG　`17-内嵌库.tsv`：内嵌 SQLite 表内容　`30-宏/`：宏与脚本原文',
   '- `19-口令与权限.tsv`：画面口令、子宏口令、FTP 口令、元件安全等级、内嵌库口令表清单',
   '- `18-二进制清单.tsv` + `91-二进制块/`：其余二进制载荷（含 SQLite 库文件）',
@@ -463,8 +491,9 @@ console.log([
   `画面 ${stat.画面数} ｜ 元件 ${stat.元件数} ｜ 状态 ${stat.状态数} ｜ 地址 ${stat.地址数} ｜ 文字 ${stat.文字条数} ｜ 图片 ${stat.图片数}`,
   `节 ${stat.节数} ｜ 记录 ${stat.记录数} ｜ 键值 ${stat.键值对数} ｜ 内嵌块 ${stat.内嵌块数} ｜ 内嵌库 ${stat.内嵌库.join(',') || '无'}`,
   `头部残留 ${stat.头部残留字节} 字节 ｜ 图片库覆盖 ${pictureCover.join(',')}`,
-  auditIssues.length ? `地址体检 ❌ ${auditIssues.length} 条：${auditIssues.map(x => `画面${x[0]}元件${x[2]} ${x[4]}=${x[5] || '（无）'}（${x[6]}）`).join('；')}` : `地址体检 ✅ ${auditRows.length} 个读写地址字段通过`,
+  auditIssues.length ? `地址体检 ❌ ${auditIssues.length} 条：${auditIssues.map(x => `画面${x[0]}元件${x[2]} ${x[4]}=${x[5] || '（无）'}（${x[6]}）`).join('；')}` : `地址体检 ✅ ${auditRows.length} 个设备地址字段 + ${internalAddrs.length} 个屏内部地址字段合法`,
   systemActions.length ? `系统功能控件 ${systemActions.length} 条（非PLC地址，不计错误）：${systemActions.map(x => `画面${x[0]}元件${x[2]} ${x[4]}=${x[5]}`).join('；')}` : '',
+  internalAddrs.length ? `屏内部地址 ${internalAddrs.length} 条（合法，非PLC地址）：${internalAddrs.map(x => `画面${x[0]}元件${x[2]} ${x[4]}=${x[5]}（${x[6]}）`).join('；')}` : '',
   '边界：解码通过只证明容器/记录可读，不代表 DIAScreen 能编译或下载；编译报 CIN/SRAM 错请先用已知可用备份做环境对照。',
   `产物目录: ${outDir}`,
 ].filter(Boolean).join('\n'))

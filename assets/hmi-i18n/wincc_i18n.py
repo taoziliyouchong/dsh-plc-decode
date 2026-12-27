@@ -509,20 +509,30 @@ def _write_xls_via_com(src, old_rows, rows, path, sheet_name="Sheet1"):
         shutil.copyfile(src, path)
     if not plan:
         return path
-    tmpdir = tempfile.mkdtemp(prefix="wincc_xls_")
-    plan_path = os.path.join(tmpdir, "plan.tsv")
-    with open(plan_path, "w", encoding="utf-8", newline="") as fh:
-        fh.write("\n".join(plan) + "\n")
-    script = os.path.join(tmpdir, "apply.ps1")
-    with open(script, "w", encoding="utf-8-sig") as fh:
-        fh.write(_COM_SCRIPT)
-    out = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-                          "-Xls", path, "-Plan", plan_path],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace",
-                         creationflags=(0x08000000 if os.name == "nt" else 0))
-    if out.returncode != 0:
-        raise RuntimeError((out.stderr or out.stdout or "COM 写表失败").strip()[:400])
-    return path
+    _mid = os.environ.get("PLCDECODE_MIDDLE_DIR")
+    _root = os.path.join(_mid, "wincc-xls-tmp") if _mid else None
+    if _root:
+        try:
+            os.makedirs(_root, exist_ok=True)
+        except OSError:
+            _root = None
+    tmpdir = tempfile.mkdtemp(prefix="wincc_xls_", dir=_root)
+    try:
+        plan_path = os.path.join(tmpdir, "plan.tsv")
+        with open(plan_path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("\n".join(plan) + "\n")
+        script = os.path.join(tmpdir, "apply.ps1")
+        with open(script, "w", encoding="utf-8-sig") as fh:
+            fh.write(_COM_SCRIPT)
+        out = subprocess.run([ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+                              "-Xls", path, "-Plan", plan_path],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             creationflags=(0x08000000 if os.name == "nt" else 0))
+        if out.returncode != 0:
+            raise RuntimeError((out.stderr or out.stdout or "COM 写表失败").strip()[:400])
+        return path
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def _write_xls_via_lokit(src, old_rows, rows, path, sheet_name="Sheet1"):
@@ -617,7 +627,7 @@ def cmd_apply(args):
 
 
 def cmd_check(args):
-    work = os.path.join(args.outdir or tempfile.gettempdir(), "_work")
+    work = os.path.join(args.outdir or os.environ.get("PLCDECODE_MIDDLE_DIR") or tempfile.gettempdir(), "_work")
     src = parse(args.src, work)
     out = parse(args.out, work)
     problems = []

@@ -54,7 +54,14 @@ def decode_dvp_to_model(dvp):
     dec = find_decoder()
     if dec is None:
         raise SystemExit('找不到 dvp_decode.py（插件资源缺失）')
-    tmp = tempfile.mkdtemp(prefix='dvp-signal-')
+    _mid = os.environ.get('PLCDECODE_MIDDLE_DIR')
+    _root = os.path.join(_mid, 'dvp-signal-work') if _mid else None
+    if _root:
+        try:
+            os.makedirs(_root, exist_ok=True)
+        except OSError:
+            _root = None
+    tmp = tempfile.mkdtemp(prefix='dvp-signal-', dir=_root)
     try:
         outdir = os.path.join(tmp, 'out')
         jpath = os.path.join(tmp, 'insts.json')
